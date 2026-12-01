@@ -1,0 +1,469 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  RefreshCw,
+  AlertCircle,
+  Shield,
+  UserPlus,
+  CheckCircle2,
+  XCircle,
+  SlidersHorizontal,
+} from "lucide-react";
+import {
+  createAdminMember,
+  fetchAdminSettings,
+  updateAdminMember,
+} from "../../services/adminApi";
+import type { AdminRole, AdminSettingsResponse } from "../../types/admin";
+
+const ROLE_OPTIONS: AdminRole[] = [
+  "super_admin",
+  "admin",
+  "finance_ops",
+  "support_agent",
+  "auditor",
+];
+
+const AdminSettingsPage: React.FC = () => {
+  const [data, setData] = useState<AdminSettingsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+
+  const [newEmail, setNewEmail] = useState("");
+  const [newFullName, setNewFullName] = useState("");
+  const [newRole, setNewRole] = useState<AdminRole>("support_agent");
+  const [saving, setSaving] = useState(false);
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchAdminSettings();
+      setData(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load admin settings.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const isSuperAdmin = data?.currentAdmin.role === "super_admin";
+
+  const handleCreateAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setSaving(true);
+    setError(null);
+    setBanner(null);
+    try {
+      await createAdminMember({
+        email: newEmail.trim(),
+        full_name: newFullName.trim(),
+        role: newRole,
+      });
+      setNewEmail("");
+      setNewFullName("");
+      setBanner("Administrator added and recorded in audit logs.");
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to add admin member.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleActive = async (id: string, currentActive: boolean) => {
+    if (!isSuperAdmin) return;
+    setSaving(true);
+    setError(null);
+    setBanner(null);
+    try {
+      await updateAdminMember(id, { is_active: !currentActive });
+      setBanner(`Admin status updated to ${!currentActive ? "active" : "disabled"}.`);
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update admin status.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRoleChange = async (id: string, role: AdminRole) => {
+    if (!isSuperAdmin) return;
+    setSaving(true);
+    setError(null);
+    setBanner(null);
+    try {
+      await updateAdminMember(id, { role });
+      setBanner(`Administrator role updated to ${role}.`);
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to change role.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading && !data) {
+    return (
+      <div className="space-y-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 h-40 animate-pulse" />
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 h-64 animate-pulse" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-white tracking-tight">
+            Settings, Roles & Configuration
+          </h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Manage RBAC administrator access, inspect server-side environment status, and review EthioLottoryBingo platform rules.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadSettings()}
+          disabled={loading}
+          className="px-4 py-2 rounded-xl bg-[#FACC15] hover:bg-yellow-400 text-[#0A1628] text-xs font-bold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh Status
+        </button>
+      </div>
+
+      {error && (
+        <div className="bg-white rounded-2xl border border-red-200 p-4 text-sm text-red-700 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {banner && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-3 text-xs font-semibold text-emerald-800">
+          {banner}
+        </div>
+      )}
+
+      {data && (
+        <>
+          {/* Current Admin + Integration Readiness */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-slate-900">
+              <div className="flex items-center gap-2 mb-4">
+                <Shield className="w-4 h-4 text-slate-600" />
+                <h3 className="text-sm font-bold">Signed-In Administrator</h3>
+              </div>
+              <dl className="grid grid-cols-2 gap-4 text-xs">
+                <div>
+                  <dt className="text-slate-500">Full Name</dt>
+                  <dd className="font-semibold text-slate-900 mt-0.5">
+                    {data.currentAdmin.fullName}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Email</dt>
+                  <dd className="font-mono text-slate-900 mt-0.5">{data.currentAdmin.email}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Assigned Role</dt>
+                  <dd className="font-mono font-bold text-slate-900 uppercase mt-0.5">
+                    {data.currentAdmin.role}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Session Expires</dt>
+                  <dd className="font-mono text-slate-700 mt-0.5">
+                    {new Date(data.currentAdmin.expiresAt).toLocaleString()}
+                  </dd>
+                </div>
+              </dl>
+              <div className="mt-4 pt-4 border-t border-slate-100">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                  Granted Permissions ({data.currentAdmin.permissions.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {data.currentAdmin.permissions.map((perm) => (
+                    <span
+                      key={perm}
+                      className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-mono text-[11px]"
+                    >
+                      {perm}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-slate-900">
+              <div className="flex items-center gap-2 mb-4">
+                <SlidersHorizontal className="w-4 h-4 text-slate-600" />
+                <h3 className="text-sm font-bold">Server Environment Readiness</h3>
+              </div>
+              <p className="text-xs text-slate-500 mb-4">
+                Secrets stay strictly server-side; only boolean configuration status is reported.
+              </p>
+              <div className="space-y-2.5 text-xs">
+                {[
+                  {
+                    label: "Supabase Project URL",
+                    ok: data.services.supabaseUrlConfigured,
+                  },
+                  {
+                    label: "Supabase Anon Key",
+                    ok: data.services.supabaseAnonConfigured,
+                  },
+                  {
+                    label: "Supabase Service-Role Key (Server-Only)",
+                    ok: data.services.supabaseServiceRoleConfigured,
+                  },
+                  {
+                    label: "Vonage Verify OTP Credentials (Server-Only)",
+                    ok: data.services.vonageVerifyConfigured,
+                  },
+                  {
+                    label: "Gemini Support API Key (Server-Only)",
+                    ok: data.services.geminiServerConfigured,
+                  },
+                  {
+                    label: "Admin Session HMAC Secret (>= 16 chars)",
+                    ok: data.services.adminSessionSecretConfigured,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className="flex items-center justify-between py-1.5 border-b border-slate-100 last:border-0"
+                  >
+                    <span className="font-medium text-slate-700">{item.label}</span>
+                    {item.ok ? (
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Configured
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                        <XCircle className="w-3.5 h-3.5" /> Missing / Fallback
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Platform Rules Summary */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 text-slate-900">
+            <h3 className="text-sm font-bold mb-4">EthioLottoryBingo Active Platform Rules</h3>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs">
+              <div>
+                <div className="text-slate-500">Payment Channels</div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.depositProviders.join(" & ")}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Official Payout Wallet</div>
+                <div className="font-mono font-bold text-slate-900 mt-0.5">
+                  {data.platformRules.payoutPhone}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Min Deposit / Withdrawal</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.minDepositEtb} / {data.platformRules.minWithdrawalEtb} ETB
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Withdrawal Window</div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.withdrawalHours}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Welcome / Invite Bonus</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.newUserBonusEtb} / {data.platformRules.inviteBonusEtb} ETB
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Bonus Unlock Rule</div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  Deposit + {data.platformRules.bonusMinWinsAfterDeposit} wins
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">House Fee / Transfer Fee</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.houseFeePercent}% / {data.platformRules.transferFeePercent}%
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500">Lobby Countdown</div>
+                <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {data.platformRules.roundSeconds}s shared cycle
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Admin Team RBAC Table */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden text-slate-900">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Administrator Accounts & RBAC</h3>
+                <p className="text-xs text-slate-500">
+                  {isSuperAdmin
+                    ? "As super_admin, you can add operators, reassign roles, or deactivate accounts."
+                    : "Only super_admin accounts can create or modify administrator roles."}
+                </p>
+              </div>
+            </div>
+
+            {isSuperAdmin && (
+              <form
+                onSubmit={handleCreateAdmin}
+                className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-end gap-3"
+              >
+                <div className="flex-1 min-w-[180px]">
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="operator@ethiolottory.com"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
+                  />
+                </div>
+                <div className="flex-1 min-w-[160px]">
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    value={newFullName}
+                    onChange={(e) => setNewFullName(e.target.value)}
+                    placeholder="Abebe Kebede"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                    Role
+                  </label>
+                  <select
+                    value={newRole}
+                    onChange={(e) => setNewRole(e.target.value as AdminRole)}
+                    className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
+                  >
+                    {ROLE_OPTIONS.map((r) => (
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 rounded-xl bg-[#0A1628] hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Add Admin
+                </button>
+              </form>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="py-3.5 px-5">Admin</th>
+                    <th className="py-3.5 px-4">Role</th>
+                    <th className="py-3.5 px-4">Status</th>
+                    <th className="py-3.5 px-4">Last Login</th>
+                    <th className="py-3.5 px-5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {data.teamMembers.map((member) => (
+                    <tr key={member.id} className="hover:bg-slate-50/80">
+                      <td className="py-3.5 px-5">
+                        <div className="font-semibold text-slate-900">{member.full_name}</div>
+                        <div className="font-mono text-slate-500">{member.email}</div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {isSuperAdmin ? (
+                          <select
+                            value={member.role}
+                            disabled={saving}
+                            onChange={(e) =>
+                              void handleRoleChange(member.id, e.target.value as AdminRole)
+                            }
+                            className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white font-mono text-xs font-semibold"
+                          >
+                            {ROLE_OPTIONS.map((r) => (
+                              <option key={r} value={r}>
+                                {r}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="font-mono font-semibold text-slate-800">
+                            {member.role}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span
+                          className={`font-semibold ${
+                            member.is_active ? "text-emerald-700" : "text-red-700"
+                          }`}
+                        >
+                          {member.is_active ? "Active" : "Disabled"}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-500 font-mono">
+                        {member.last_login_at
+                          ? new Date(member.last_login_at).toLocaleString()
+                          : "Never"}
+                      </td>
+                      <td className="py-3.5 px-5 text-right">
+                        {isSuperAdmin && member.id !== data.currentAdmin.id ? (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void handleToggleActive(member.id, member.is_active)}
+                            className="px-3 py-1 rounded-lg border border-slate-300 hover:bg-slate-100 font-semibold text-slate-700 cursor-pointer"
+                          >
+                            {member.is_active ? "Disable" : "Activate"}
+                          </button>
+                        ) : (
+                          <span className="text-slate-400">
+                            {member.id === data.currentAdmin.id ? "Current session" : "-"}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+export default AdminSettingsPage;

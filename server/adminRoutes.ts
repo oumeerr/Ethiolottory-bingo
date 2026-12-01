@@ -1,0 +1,1936 @@
+import crypto from "crypto";
+import type { Express, Request, Response, NextFunction } from "express";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
+import { APP_CONFIG } from "../config";
+import type {
+  AdminActiveRoundItem,
+  AdminActivityItem,
+  AdminAuditLogRecord,
+  AdminCompletedGameItem,
+  AdminDataMode,
+  AdminOtpEventItem,
+  AdminPaymentProofRecord,
+  AdminPermission,
+  AdminRole,
+  AdminSessionUser,
+  AdminTeamMember,
+  AdminTransactionRecord,
+  AdminUserRecord,
+  DailySeriesPoint,
+  ServiceHealthItem,
+} from "../types/admin";
+import { getVonageConfig } from "./vonageService";
+
+export const ADMIN_ROLE_PERMISSIONS: Record<AdminRole, AdminPermission[]> = {
+  super_admin: [
+    "overview:read",
+    "users:read",
+    "users:write",
+    "games:read",
+    "games:write",
+    "otp:read",
+    "transactions:read",
+    "transactions:reconcile",
+    "reports:export",
+    "settings:read",
+    "settings:write",
+    "audit:read",
+  ],
+  admin: [
+    "overview:read",
+    "users:read",
+    "users:write",
+    "games:read",
+    "games:write",
+    "otp:read",
+    "transactions:read",
+    "transactions:reconcile",
+    "reports:export",
+    "settings:read",
+    "audit:read",
+  ],
+  finance_ops: [
+    "overview:read",
+    "users:read",
+    "transactions:read",
+    "transactions:reconcile",
+    "reports:export",
+    "audit:read",
+  ],
+  support_agent: [
+    "overview:read",
+    "users:read",
+    "users:write",
+    "games:read",
+    "otp:read",
+    "transactions:read",
+  ],
+  auditor: [
+    "overview:read",
+    "users:read",
+    "games:read",
+    "otp:read",
+    "transactions:read",
+    "reports:export",
+    "settings:read",
+    "audit:read",
+  ],
+};
+
+export interface AdminContext {
+  supabase: SupabaseClient | null;
+  isSupabaseReady: boolean;
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  localProfiles: Array<{
+    id: string;
+    telegram_id: number;
+    username: string;
+    phone: string;
+    balance: number;
+    bonus_balance: number;
+    games_played: number;
+    games_won: number;
+    games_won_after_deposit: number;
+    has_deposited: boolean;
+    referrals_count: number;
+    referrer_id?: number;
+    referral_id?: string;
+    is_admin?: boolean;
+    account_status?: "active" | "suspended" | "flagged";
+    phone_verified?: boolean;
+    created_at?: string;
+  }>;
+  localGames: Array<{
+    id: string;
+    round_number?: number;
+    winner_id: number;
+    prize_amount: number;
+    total_stake_pool?: number;
+    house_fee?: number;
+    card_id: number;
+    winning_card_ids?: number[];
+    mode: "classic" | "mini";
+    called_numbers: number[];
+    win_numbers: number[];
+    player_count: number;
+    status?: "playing" | "completed" | "voided";
+    created_at: string;
+  }>;
+  localTransactions: Array<Record<string, unknown>>;
+  localOtpEvents: AdminOtpEventItem[];
+  localPaymentProofs: AdminPaymentProofRecord[];
+  localAuditLogs: AdminAuditLogRecord[];
+  getLobbySnapshot: () => {
+    roundNumber: number;
+    secondsRemaining: number;
+    playersQueued: number;
+    cardsStaked: number;
+    countdownEnd: string;
+    activeRounds: AdminActiveRoundItem[];
+  };
+  clearLobbyStakes: () => Promise<void>;
+}
+
+const ADMIN_COOKIE_NAME = "el_admin_session";
+const SESSION_TTL_SECONDS = 8 * 60 * 60; // 8 hours
+
+const getSessionSecret = (): string => {
+  const configured = (process.env.ADMIN_SESSION_SECRET || "").trim();
+  if (configured.length >= 16) return configured;
+  const seed =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.GEMINI_API_KEY ||
+    "ethiolottory-local-dev-session-secret";
+  return crypto.createHash("sha256").update(`el-admin:${seed}`).digest("hex");
+};
+
+const signAdminToken = (payload: AdminSessionUser): string => {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getSessionSecret())
+    .update(encoded)
+    .digest("base64url");
+  return `${encoded}.${sig}`;
+};
+
+const verifyAdminToken = (token: string): AdminSessionUser | null => {
+  if (!token || !token.includes(".")) return null;
+  const [encoded, providedSig] = token.split(".");
+  if (!encoded || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", getSessionSecret())
+    .update(encoded)
+    .digest("base64url");
+
+  const bufA = Buffer.from(providedSig);
+  const bufB = Buffer.from(expectedSig);
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as AdminSessionUser;
+    if (!decoded.email || !decoded.role || !decoded.expiresAt) return null;
+    if (Date.now() > new Date(decoded.expiresAt).getTime()) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+};
+
+const parseCookies = (cookieHeader?: string): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  cookieHeader.split(";").forEach((part) => {
+    const idx = part.indexOf("=");
+    if (idx === -1) return;
+    const key = part.slice(0, idx).trim();
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    out[key] = val;
+  });
+  return out;
+};
+
+const getClientIp = (req: Request): string => {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || "unknown";
+};
+
+// Sliding-window in-memory rate limiter
+const createRateLimiter = (windowMs: number, maxHits: number, message: string) => {
+  const buckets = new Map<string, number[]>();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = `${req.path}:${getClientIp(req)}`;
+    const now = Date.now();
+    const hits = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (hits.length >= maxHits) {
+      return res.status(429).json({ error: message });
+    }
+    hits.push(now);
+    buckets.set(key, hits);
+    return next();
+  };
+};
+
+const sanitizeCsvCell = (raw: unknown): string => {
+  let str = String(raw ?? "");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
+const buildCsv = (columns: string[], rows: Array<Record<string, string | number>>): string => {
+  const header = columns.map(sanitizeCsvCell).join(",");
+  const lines = rows.map((row) => columns.map((col) => sanitizeCsvCell(row[col])).join(","));
+  return [header, ...lines].join("\n");
+};
+
+const paginate = <T>(items: T[], pageRaw: unknown, pageSizeRaw: unknown) => {
+  const page = Math.max(1, Number(pageRaw) || 1);
+  const pageSize = Math.min(100, Math.max(5, Number(pageSizeRaw) || 15));
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * pageSize;
+  return {
+    items: items.slice(start, start + pageSize),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+  };
+};
+
+const buildLast7DaysLabels = (): string[] => {
+  const labels: string[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86_400_000);
+    labels.push(d.toISOString().slice(5, 10));
+  }
+  return labels;
+};
+
+const safeStringCompare = (a: string, b: string): boolean => {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+interface LocalAdminAccount {
+  id: string;
+  email: string;
+  full_name: string;
+  password: string;
+  role: AdminRole;
+  permissions: AdminPermission[];
+  is_active: boolean;
+  last_login_at?: string | null;
+  created_at: string;
+}
+
+export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
+  const dataMode: AdminDataMode = ctx.isSupabaseReady ? "supabase_live" : "local_demo";
+
+  const localAdmins: LocalAdminAccount[] = [
+    {
+      id: "admin-local-1",
+      email: (process.env.ADMIN_BOOTSTRAP_EMAIL || "admin@ethiolottorybingo.com").toLowerCase(),
+      full_name: "Platform Super Admin",
+      password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Admin@Ethio2026!",
+      role: "super_admin",
+      permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+      is_active: true,
+      last_login_at: null,
+      created_at: new Date(Date.now() - 14 * 86_400_000).toISOString(),
+    },
+    {
+      id: "admin-local-2",
+      email: "finance@ethiolottorybingo.com",
+      full_name: "Finance Reconciliation Lead",
+      password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Finance@Ethio2026!",
+      role: "finance_ops",
+      permissions: ADMIN_ROLE_PERMISSIONS.finance_ops,
+      is_active: true,
+      last_login_at: null,
+      created_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+    },
+  ];
+
+  const authRateLimiter = createRateLimiter(
+    15 * 60_000,
+    12,
+    "Too many admin sign-in attempts. Please wait 15 minutes before trying again.",
+  );
+  const apiRateLimiter = createRateLimiter(
+    60_000,
+    120,
+    "Admin API rate limit reached. Slow down requests and try again.",
+  );
+
+  const recordAuditLog = async (
+    req: Request,
+    actor: Pick<AdminSessionUser, "id" | "email" | "role">,
+    action: string,
+    targetType: string,
+    targetId: string,
+    details: Record<string, unknown> = {},
+  ) => {
+    const ip = getClientIp(req);
+    const createdAt = new Date().toISOString();
+
+    if (ctx.supabase) {
+      try {
+        await ctx.supabase.from("audit_logs").insert([
+          {
+            actor_id: actor.id,
+            actor_email: actor.email,
+            actor_role: actor.role,
+            action,
+            target_type: targetType,
+            target_id: targetId,
+            details,
+            ip_address: ip,
+            created_at: createdAt,
+          },
+        ]);
+        return;
+      } catch (err) {
+        console.error("Failed to insert Supabase audit_log:", err);
+      }
+    }
+
+    ctx.localAuditLogs.unshift({
+      id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      actor_id: actor.id,
+      actor_email: actor.email,
+      actor_role: actor.role,
+      action,
+      target_type: targetType,
+      target_id: targetId,
+      details,
+      ip_address: ip,
+      created_at: createdAt,
+    });
+  };
+
+  interface AdminRequest extends Request {
+    adminUser?: AdminSessionUser;
+  }
+
+  const requireAdmin =
+    (requiredPermission?: AdminPermission) =>
+    async (req: AdminRequest, res: Response, next: NextFunction) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const authHeader = req.headers.authorization || "";
+      const bearerToken = authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+      const rawToken = bearerToken || cookies[ADMIN_COOKIE_NAME] || "";
+
+      const sessionUser = verifyAdminToken(rawToken);
+      if (!sessionUser) {
+        return res.status(401).json({
+          error: "Admin authentication required. Please sign in to continue.",
+        });
+      }
+
+      // Live DB re-verification for active admin status when Supabase is active
+      if (ctx.supabase && sessionUser.authMode === "supabase") {
+        const { data: adminRow } = await ctx.supabase
+          .from("admin_users")
+          .select("id, email, full_name, role, permissions, is_active")
+          .ilike("email", sessionUser.email)
+          .maybeSingle();
+
+        if (!adminRow || !adminRow.is_active) {
+          return res.status(403).json({
+            error: "Admin account is deactivated or no longer authorized.",
+          });
+        }
+
+        const role = adminRow.role as AdminRole;
+        const dbPermissions = Array.isArray(adminRow.permissions)
+          ? (adminRow.permissions as AdminPermission[])
+          : ADMIN_ROLE_PERMISSIONS[role] || [];
+
+        sessionUser.role = role;
+        sessionUser.permissions =
+          dbPermissions.length > 0 ? dbPermissions : ADMIN_ROLE_PERMISSIONS[role] || [];
+      }
+
+      if (
+        requiredPermission &&
+        sessionUser.role !== "super_admin" &&
+        !sessionUser.permissions.includes(requiredPermission)
+      ) {
+        return res.status(403).json({
+          error: `Insufficient permissions: requires "${requiredPermission}".`,
+        });
+      }
+
+      req.adminUser = sessionUser;
+      return next();
+    };
+
+  const setAdminCookie = (res: Response, token: string) => {
+    const isProd = process.env.NODE_ENV === "production";
+    res.cookie(ADMIN_COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: isProd,
+      path: "/",
+      maxAge: SESSION_TTL_SECONDS * 1000,
+    });
+  };
+
+  // Public capability check for the Admin Login screen (no secrets exposed)
+  app.get("/api/admin/auth/status", (_req: Request, res: Response) => {
+    return res.status(200).json({
+      dataMode,
+      supabaseConfigured: ctx.isSupabaseReady,
+      vonageConfigured: getVonageConfig().configured,
+    });
+  });
+
+  // Server-Verified Admin Login
+  app.post("/api/admin/auth/login", authRateLimiter, async (req: Request, res: Response) => {
+    const schema = z.object({
+      email: z.string().email().optional(),
+      password: z.string().min(6).max(200).optional(),
+      supabaseAccessToken: z.string().min(10).optional(),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Enter a valid email and password." });
+    }
+
+    const { email, password, supabaseAccessToken } = parsed.data;
+    const normalizedEmail = (email || "").trim().toLowerCase();
+
+    try {
+      if (ctx.supabase) {
+        let verifiedEmail = "";
+        let authUserId = "";
+
+        if (supabaseAccessToken) {
+          const { data: userRes, error: userErr } = await ctx.supabase.auth.getUser(
+            supabaseAccessToken,
+          );
+          if (userErr || !userRes?.user?.email) {
+            return res.status(401).json({ error: "Invalid or expired Supabase session token." });
+          }
+          verifiedEmail = userRes.user.email.toLowerCase();
+          authUserId = userRes.user.id;
+        } else if (normalizedEmail && password) {
+          if (!ctx.supabaseUrl || !ctx.supabaseAnonKey) {
+            return res.status(503).json({
+              error: "SUPABASE_ANON_KEY is required on the server for password verification.",
+            });
+          }
+          const authClient = createClient(ctx.supabaseUrl, ctx.supabaseAnonKey, {
+            auth: { persistSession: false, autoRefreshToken: false },
+          });
+          const { data: signInData, error: signInErr } =
+            await authClient.auth.signInWithPassword({
+              email: normalizedEmail,
+              password,
+            });
+
+          if (signInErr || !signInData.user?.email) {
+            return res.status(401).json({ error: "Invalid administrator email or password." });
+          }
+          verifiedEmail = signInData.user.email.toLowerCase();
+          authUserId = signInData.user.id;
+        } else {
+          return res.status(400).json({ error: "Email and password are required." });
+        }
+
+        const { data: adminRow, error: adminErr } = await ctx.supabase
+          .from("admin_users")
+          .select("id, auth_user_id, email, full_name, role, permissions, is_active")
+          .ilike("email", verifiedEmail)
+          .maybeSingle();
+
+        if (adminErr) {
+          return res.status(500).json({
+            error:
+              "Admin role verification failed. Ensure the admin_users migration has been applied.",
+          });
+        }
+
+        if (!adminRow || !adminRow.is_active) {
+          return res.status(403).json({
+            error: "This account is not authorized for the Admin Portal.",
+          });
+        }
+
+        await ctx.supabase
+          .from("admin_users")
+          .update({
+            auth_user_id: adminRow.auth_user_id || authUserId || null,
+            last_login_at: new Date().toISOString(),
+          })
+          .eq("id", adminRow.id);
+
+        const role = adminRow.role as AdminRole;
+        const permissions =
+          Array.isArray(adminRow.permissions) && adminRow.permissions.length > 0
+            ? (adminRow.permissions as AdminPermission[])
+            : ADMIN_ROLE_PERMISSIONS[role];
+
+        const sessionUser: AdminSessionUser = {
+          id: String(adminRow.id),
+          email: adminRow.email,
+          fullName: adminRow.full_name,
+          role,
+          permissions,
+          authMode: "supabase",
+          expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+        };
+
+        const token = signAdminToken(sessionUser);
+        setAdminCookie(res, token);
+        await recordAuditLog(req, sessionUser, "admin.login", "admin_users", sessionUser.id, {
+          authMode: "supabase",
+        });
+
+        return res.status(200).json({ admin: sessionUser, token, dataMode });
+      }
+
+      // Local Demo Mode (only active when Supabase service role is not configured)
+      if (!normalizedEmail || !password) {
+        return res.status(400).json({ error: "Email and password are required." });
+      }
+
+      const matchedLocal = localAdmins.find(
+        (a) => a.email.toLowerCase() === normalizedEmail && a.is_active,
+      );
+      if (!matchedLocal || !safeStringCompare(matchedLocal.password, password)) {
+        return res.status(401).json({ error: "Invalid administrator email or password." });
+      }
+
+      matchedLocal.last_login_at = new Date().toISOString();
+      const sessionUser: AdminSessionUser = {
+        id: matchedLocal.id,
+        email: matchedLocal.email,
+        fullName: matchedLocal.full_name,
+        role: matchedLocal.role,
+        permissions: matchedLocal.permissions,
+        authMode: "local_demo",
+        expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+      };
+
+      const token = signAdminToken(sessionUser);
+      setAdminCookie(res, token);
+      await recordAuditLog(req, sessionUser, "admin.login", "admin_users", sessionUser.id, {
+        authMode: "local_demo",
+      });
+
+      return res.status(200).json({ admin: sessionUser, token, dataMode });
+    } catch (err) {
+      console.error("Admin login error:", err);
+      return res.status(500).json({ error: "Authentication service error." });
+    }
+  });
+
+  app.post("/api/admin/auth/logout", (req: AdminRequest, res: Response) => {
+    res.clearCookie(ADMIN_COOKIE_NAME, { path: "/" });
+    return res.status(200).json({ success: true });
+  });
+
+  app.get("/api/admin/auth/me", requireAdmin(), (req: AdminRequest, res: Response) => {
+    return res.status(200).json({ admin: req.adminUser, dataMode });
+  });
+
+  // Apply API rate limiter to all operational admin routes
+  app.use("/api/admin", apiRateLimiter);
+
+  // Helper loaders (Supabase Live vs Local Demo)
+  const loadUsers = async (): Promise<AdminUserRecord[]> => {
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("profiles")
+        .select(
+          "id, telegram_id, username, phone, balance, bonus_balance, games_played, games_won, games_won_after_deposit, has_deposited, referrer_id, account_status, phone_verified, created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(1000);
+      if (error) throw error;
+
+      const rows = data || [];
+      const refCounts = new Map<number, number>();
+      rows.forEach((r) => {
+        if (r.referrer_id) {
+          refCounts.set(Number(r.referrer_id), (refCounts.get(Number(r.referrer_id)) || 0) + 1);
+        }
+      });
+
+      return rows.map((r) => ({
+        id: String(r.id),
+        telegram_id: Number(r.telegram_id),
+        referral_id: String(r.telegram_id),
+        username: r.username || `Player_${r.telegram_id}`,
+        phone: r.phone || "",
+        balance: Number(r.balance) || 0,
+        bonus_balance: Number(r.bonus_balance) || 0,
+        games_played: Number(r.games_played) || 0,
+        games_won: Number(r.games_won) || 0,
+        games_won_after_deposit: Number(r.games_won_after_deposit) || 0,
+        has_deposited: Boolean(r.has_deposited),
+        referrals_count: refCounts.get(Number(r.telegram_id)) || 0,
+        referrer_id: r.referrer_id ? Number(r.referrer_id) : null,
+        phone_verified: Boolean(r.phone_verified ?? Boolean(r.phone)),
+        account_status:
+          (r.account_status as "active" | "suspended" | "flagged") || "active",
+        created_at: r.created_at || new Date().toISOString(),
+      }));
+    }
+
+    return ctx.localProfiles.map((p) => ({
+      id: p.id,
+      telegram_id: p.telegram_id,
+      referral_id: p.referral_id || String(p.telegram_id),
+      username: p.username,
+      phone: p.phone,
+      balance: Number(p.balance) || 0,
+      bonus_balance: Number(p.bonus_balance) || 0,
+      games_played: Number(p.games_played) || 0,
+      games_won: Number(p.games_won) || 0,
+      games_won_after_deposit: Number(p.games_won_after_deposit) || 0,
+      has_deposited: Boolean(p.has_deposited),
+      referrals_count: Number(p.referrals_count) || 0,
+      referrer_id: p.referrer_id ?? null,
+      phone_verified: p.phone_verified ?? true,
+      account_status: p.account_status || "active",
+      created_at: p.created_at || new Date(Date.now() - 86_400_000).toISOString(),
+    }));
+  };
+
+  const loadTransactions = async (): Promise<AdminTransactionRecord[]> => {
+    const users = await loadUsers();
+    const userMap = new Map<number, AdminUserRecord>();
+    users.forEach((u) => userMap.set(u.telegram_id, u));
+
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("transactions")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(1000);
+      if (error) throw error;
+
+      return (data || []).map((tx) => {
+        const uid = Number(tx.user_id);
+        const owner = userMap.get(uid);
+        const meta = (tx.metadata || {}) as Record<string, unknown>;
+        return {
+          id: String(tx.id),
+          user_id: uid,
+          username: owner?.username || (meta.recipientUsername as string) || `User_${uid}`,
+          phone: owner?.phone || "",
+          amount: Number(tx.amount) || 0,
+          type: tx.type as AdminTransactionRecord["type"],
+          status: (tx.status as AdminTransactionRecord["status"]) || "completed",
+          payment_provider:
+            (tx.payment_provider as string) ||
+            (meta.provider as string) ||
+            (meta.method as string) ||
+            null,
+          external_ref: (tx.external_ref as string) || (meta.refId as string) || null,
+          reconciled_by: (tx.reconciled_by as string) || null,
+          reconciled_at: (tx.reconciled_at as string) || null,
+          reconciliation_note: (tx.reconciliation_note as string) || null,
+          metadata: meta,
+          created_at: tx.created_at || new Date().toISOString(),
+        };
+      });
+    }
+
+    return ctx.localTransactions.map((tx) => {
+      const uid = Number(tx.user_id);
+      const owner = userMap.get(uid);
+      const meta = (tx.metadata || {}) as Record<string, unknown>;
+      return {
+        id: String(tx.id),
+        user_id: uid,
+        username:
+          owner?.username ||
+          (tx.recipient_username as string) ||
+          (meta.recipientUsername as string) ||
+          `User_${uid}`,
+        phone: owner?.phone || "",
+        amount: Number(tx.amount) || 0,
+        type: String(tx.type) as AdminTransactionRecord["type"],
+        status: (String(tx.status || "completed") as AdminTransactionRecord["status"]),
+        payment_provider:
+          (tx.payment_provider as string) ||
+          (meta.provider as string) ||
+          (meta.method as string) ||
+          null,
+        external_ref: (tx.external_ref as string) || (meta.refId as string) || null,
+        reconciled_by: (tx.reconciled_by as string) || null,
+        reconciled_at: (tx.reconciled_at as string) || null,
+        reconciliation_note: (tx.reconciliation_note as string) || null,
+        metadata: meta,
+        created_at: String(tx.created_at || new Date().toISOString()),
+      };
+    });
+  };
+
+  const loadCompletedGames = async (): Promise<AdminCompletedGameItem[]> => {
+    const users = await loadUsers();
+    const userMap = new Map<number, AdminUserRecord>();
+    users.forEach((u) => userMap.set(u.telegram_id, u));
+
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("game_history")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(500);
+      if (error) throw error;
+
+      return (data || []).map((g) => {
+        const prize = Number(g.prize_amount) || 0;
+        const pool =
+          Number(g.total_stake_pool) ||
+          Math.round(prize / (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT));
+        const fee = Number(g.house_fee) || Math.max(0, pool - prize);
+        const winId = Number(g.winner_id);
+        return {
+          id: String(g.id),
+          round_number: g.round_number ? Number(g.round_number) : null,
+          winner_id: winId,
+          winner_username: userMap.get(winId)?.username || `Player_${winId}`,
+          prize_amount: prize,
+          total_stake_pool: pool,
+          house_fee: fee,
+          card_id: Number(g.card_id) || 1,
+          mode: g.mode === "mini" ? "mini" : "classic",
+          called_numbers: Array.isArray(g.called_numbers) ? g.called_numbers : [],
+          win_numbers: Array.isArray(g.win_numbers) ? g.win_numbers : [],
+          player_count: Number(g.player_count) || 2,
+          status: (g.status as AdminCompletedGameItem["status"]) || "completed",
+          created_at: g.created_at || new Date().toISOString(),
+        };
+      });
+    }
+
+    return ctx.localGames.map((g) => {
+      const prize = Number(g.prize_amount) || 0;
+      const pool =
+        Number(g.total_stake_pool) ||
+        Math.round(prize / (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT));
+      const fee = Number(g.house_fee) || Math.max(0, pool - prize);
+      return {
+        id: g.id,
+        round_number: g.round_number ?? null,
+        winner_id: g.winner_id,
+        winner_username: userMap.get(g.winner_id)?.username || `Player_${g.winner_id}`,
+        prize_amount: prize,
+        total_stake_pool: pool,
+        house_fee: fee,
+        card_id: g.card_id,
+        winning_card_ids: g.winning_card_ids,
+        mode: g.mode,
+        called_numbers: g.called_numbers,
+        win_numbers: g.win_numbers,
+        player_count: g.player_count,
+        status: g.status || "completed",
+        created_at: g.created_at,
+      };
+    });
+  };
+
+  const loadOtpEvents = async (): Promise<AdminOtpEventItem[]> => {
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("otp_events")
+        .select(
+          "id, masked_recipient, provider, request_id, status, error_code, error_summary, created_at",
+        )
+        .order("created_at", { ascending: false })
+        .limit(500);
+
+      if (!error && data) {
+        return data.map((row) => ({
+          id: String(row.id),
+          masked_recipient: row.masked_recipient,
+          provider: row.provider as "vonage" | "local_fallback",
+          request_id: row.request_id || null,
+          status: row.status as AdminOtpEventItem["status"],
+          error_code: row.error_code || null,
+          error_summary: row.error_summary || null,
+          created_at: row.created_at,
+        }));
+      }
+    }
+
+    return ctx.localOtpEvents;
+  };
+
+  const loadPaymentProofs = async (): Promise<AdminPaymentProofRecord[]> => {
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("payment_proofs")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(200);
+      if (!error && data) {
+        return data.map((p) => ({
+          id: String(p.id),
+          user_id: Number(p.user_id || 0),
+          username: p.username || `Player_${p.user_id || 0}`,
+          provider: p.provider || "telebirr",
+          ref_id: p.ref_id,
+          amount: Number(p.amount) || 0,
+          notes: p.notes || "",
+          receipt_filename: p.receipt_filename || "",
+          status: (p.status as AdminPaymentProofRecord["status"]) || "pending",
+          reviewed_by: p.reviewed_by || null,
+          reviewed_at: p.reviewed_at || null,
+          created_at: p.created_at,
+        }));
+      }
+    }
+    return ctx.localPaymentProofs;
+  };
+
+  const loadAuditLogs = async (): Promise<AdminAuditLogRecord[]> => {
+    if (ctx.supabase) {
+      const { data, error } = await ctx.supabase
+        .from("audit_logs")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(500);
+      if (!error && data) {
+        return data.map((a) => ({
+          id: String(a.id),
+          actor_id: String(a.actor_id),
+          actor_email: a.actor_email,
+          actor_role: a.actor_role,
+          action: a.action,
+          target_type: a.target_type,
+          target_id: a.target_id,
+          details: (a.details || {}) as Record<string, unknown>,
+          ip_address: a.ip_address || null,
+          created_at: a.created_at,
+        }));
+      }
+    }
+    return ctx.localAuditLogs;
+  };
+
+  // 1. OVERVIEW
+  app.get(
+    "/api/admin/overview",
+    requireAdmin("overview:read"),
+    async (_req: AdminRequest, res: Response) => {
+      try {
+        const [users, txs, games, otpEvents, audits] = await Promise.all([
+          loadUsers(),
+          loadTransactions(),
+          loadCompletedGames(),
+          loadOtpEvents(),
+          loadAuditLogs(),
+        ]);
+
+        const lobby = ctx.getLobbySnapshot();
+        const now = Date.now();
+        const dayMs = 86_400_000;
+        const newSignups24h = users.filter(
+          (u) => now - new Date(u.created_at).getTime() <= dayMs,
+        ).length;
+        const newSignups7d = users.filter(
+          (u) => now - new Date(u.created_at).getTime() <= 7 * dayMs,
+        ).length;
+
+        const totalDepositVolume = txs
+          .filter((t) => t.type === "deposit" && t.status === "completed")
+          .reduce((sum, t) => sum + t.amount, 0);
+
+        const pendingTxs = txs.filter((t) => t.status === "pending");
+        const pendingWithdrawalsAmount = pendingTxs
+          .filter((t) => t.type === "withdrawal" || t.type === "withdraw")
+          .reduce((sum, t) => sum + t.amount, 0);
+
+        const houseRevenueTotal = games.reduce((sum, g) => sum + (g.house_fee || 0), 0);
+        const bonusLiabilityTotal = users.reduce((sum, u) => sum + u.bonus_balance, 0);
+
+        const otp24h = otpEvents.filter(
+          (o) => now - new Date(o.created_at).getTime() <= dayMs,
+        );
+        const otpFailed24h = otp24h.filter((o) => o.status === "failed").length;
+        const otpFailureRate24h =
+          otp24h.length > 0
+            ? Number(((otpFailed24h / otp24h.length) * 100).toFixed(1))
+            : 0;
+
+        const dayLabels = buildLast7DaysLabels();
+        const signupSeries: DailySeriesPoint[] = dayLabels.map((label) => ({
+          label,
+          value: users.filter((u) => u.created_at.slice(5, 10) === label).length,
+        }));
+        const revenueSeries: DailySeriesPoint[] = dayLabels.map((label) => ({
+          label,
+          value: txs
+            .filter(
+              (t) =>
+                t.created_at.slice(5, 10) === label &&
+                t.type === "deposit" &&
+                t.status === "completed",
+            )
+            .reduce((s, t) => s + t.amount, 0),
+          secondaryValue: games
+            .filter((g) => g.created_at.slice(5, 10) === label)
+            .reduce((s, g) => s + g.house_fee, 0),
+        }));
+
+        const vonageCfg = getVonageConfig();
+        const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+        const serviceHealth: ServiceHealthItem[] = [
+          {
+            id: "supabase-db",
+            name: "Supabase PostgreSQL",
+            status: ctx.isSupabaseReady ? "operational" : "unconfigured",
+            detail: ctx.isSupabaseReady
+              ? "Service-role backend connected"
+              : "Using local in-memory store (configure SUPABASE_SERVICE_ROLE_KEY)",
+            mode: ctx.isSupabaseReady ? "live" : "fallback",
+          },
+          {
+            id: "supabase-auth",
+            name: "Supabase Auth & RLS",
+            status:
+              ctx.isSupabaseReady && Boolean(ctx.supabaseAnonKey)
+                ? "operational"
+                : "unconfigured",
+            detail:
+              ctx.isSupabaseReady && Boolean(ctx.supabaseAnonKey)
+                ? "Server-verified admin JWT + RBAC active"
+                : "Demo session signing active (connect Supabase for production Auth)",
+            mode: ctx.isSupabaseReady && Boolean(ctx.supabaseAnonKey) ? "live" : "fallback",
+          },
+          {
+            id: "vonage-verify",
+            name: "Vonage Verify OTP",
+            status: vonageCfg.configured ? "operational" : "unconfigured",
+            detail: vonageCfg.configured
+              ? `Active sender brand: ${vonageCfg.brandName}`
+              : "Local fallback OTP active (add VONAGE_API_KEY & VONAGE_API_SECRET)",
+            mode: vonageCfg.configured ? "live" : "fallback",
+          },
+          {
+            id: "gemini-ai",
+            name: "Customer AI Assistant",
+            status: geminiConfigured ? "operational" : "unconfigured",
+            detail: geminiConfigured
+              ? "Server-side Gemini API configured"
+              : "Missing GEMINI_API_KEY in server environment",
+            mode: geminiConfigured ? "live" : "missing",
+          },
+        ];
+
+        const recentActivity: AdminActivityItem[] = [
+          ...txs.slice(0, 4).map((t) => ({
+            id: `act-tx-${t.id}`,
+            category: "transaction" as const,
+            title: `${t.type.toUpperCase()} • ${t.amount.toLocaleString()} ETB`,
+            detail: `${t.username || t.user_id} (${t.status})`,
+            timestamp: t.created_at,
+            status:
+              t.status === "completed"
+                ? ("success" as const)
+                : t.status === "pending"
+                  ? ("warning" as const)
+                  : ("danger" as const),
+          })),
+          ...games.slice(0, 3).map((g) => ({
+            id: `act-gm-${g.id}`,
+            category: "game" as const,
+            title: `${g.mode.toUpperCase()} Round Won • ${g.prize_amount.toLocaleString()} ETB`,
+            detail: `Winner: ${g.winner_username} (Card #${g.card_id})`,
+            timestamp: g.created_at,
+            status: "success" as const,
+          })),
+          ...audits.slice(0, 3).map((a) => ({
+            id: `act-aud-${a.id}`,
+            category: "audit" as const,
+            title: a.action,
+            detail: `${a.actor_email} → ${a.target_type}:${a.target_id}`,
+            timestamp: a.created_at,
+            status: "neutral" as const,
+          })),
+        ]
+          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+          .slice(0, 10);
+
+        return res.status(200).json({
+          dataMode,
+          kpis: {
+            totalUsers: users.length,
+            newSignups24h,
+            newSignups7d,
+            activeLobbyPlayers: lobby.playersQueued,
+            activePlayingRounds: lobby.activeRounds.filter((r) => r.status === "playing")
+              .length,
+            totalCompletedGames: games.length,
+            totalDepositVolume,
+            pendingTransactionsCount: pendingTxs.length,
+            pendingWithdrawalsAmount,
+            houseRevenueTotal,
+            bonusLiabilityTotal,
+            otpRequests24h: otp24h.length,
+            otpFailureRate24h,
+          },
+          signupSeries,
+          revenueSeries,
+          serviceHealth,
+          recentActivity,
+        });
+      } catch (err) {
+        console.error("Admin overview error:", err);
+        return res.status(500).json({ error: "Failed to load overview metrics." });
+      }
+    },
+  );
+
+  // 2. USERS
+  app.get(
+    "/api/admin/users",
+    requireAdmin("users:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const search = String(req.query.search || "").trim().toLowerCase();
+        const status = String(req.query.status || "all");
+        const verified = String(req.query.verified || "all");
+        const deposited = String(req.query.deposited || "all");
+
+        let users = await loadUsers();
+
+        if (search) {
+          users = users.filter(
+            (u) =>
+              u.username.toLowerCase().includes(search) ||
+              u.phone.toLowerCase().includes(search) ||
+              u.referral_id.includes(search),
+          );
+        }
+        if (status !== "all") {
+          users = users.filter((u) => u.account_status === status);
+        }
+        if (verified === "verified") {
+          users = users.filter((u) => u.phone_verified);
+        } else if (verified === "unverified") {
+          users = users.filter((u) => !u.phone_verified);
+        }
+        if (deposited === "yes") {
+          users = users.filter((u) => u.has_deposited);
+        } else if (deposited === "no") {
+          users = users.filter((u) => !u.has_deposited);
+        }
+
+        const paged = paginate(users, req.query.page, req.query.pageSize);
+        return res.status(200).json({ dataMode, ...paged });
+      } catch (err) {
+        console.error("Admin users error:", err);
+        return res.status(500).json({ error: "Failed to load users list." });
+      }
+    },
+  );
+
+  app.patch(
+    "/api/admin/users/:telegramId",
+    requireAdmin("users:write"),
+    async (req: AdminRequest, res: Response) => {
+      const schema = z.object({
+        account_status: z.enum(["active", "suspended", "flagged"]).optional(),
+        phone_verified: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid user update payload." });
+      }
+
+      const telegramId = Number(req.params.telegramId);
+      if (Number.isNaN(telegramId)) {
+        return res.status(400).json({ error: "Invalid user ID." });
+      }
+
+      try {
+        const updates: Record<string, unknown> = {
+          updated_at: new Date().toISOString(),
+        };
+        if (parsed.data.account_status !== undefined) {
+          updates.account_status = parsed.data.account_status;
+        }
+        if (parsed.data.phone_verified !== undefined) {
+          updates.phone_verified = parsed.data.phone_verified;
+        }
+
+        if (ctx.supabase) {
+          const { data, error } = await ctx.supabase
+            .from("profiles")
+            .update(updates)
+            .eq("telegram_id", telegramId)
+            .select("telegram_id, username, account_status, phone_verified")
+            .maybeSingle();
+
+          if (error) throw error;
+          if (!data) return res.status(404).json({ error: "User not found." });
+        } else {
+          const prof = ctx.localProfiles.find((p) => p.telegram_id === telegramId);
+          if (!prof) return res.status(404).json({ error: "User not found." });
+          if (parsed.data.account_status !== undefined) {
+            prof.account_status = parsed.data.account_status;
+          }
+          if (parsed.data.phone_verified !== undefined) {
+            prof.phone_verified = parsed.data.phone_verified;
+          }
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "user.updated",
+          "profile",
+          String(telegramId),
+          parsed.data,
+        );
+
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Admin update user error:", err);
+        return res.status(500).json({ error: "Failed to update user account." });
+      }
+    },
+  );
+
+  // 3. GAMES
+  app.get(
+    "/api/admin/games",
+    requireAdmin("games:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const modeFilter = String(req.query.mode || "all");
+        const search = String(req.query.search || "").trim().toLowerCase();
+        const lobby = ctx.getLobbySnapshot();
+        let games = await loadCompletedGames();
+
+        if (modeFilter !== "all") {
+          games = games.filter((g) => g.mode === modeFilter);
+        }
+        if (search) {
+          games = games.filter(
+            (g) =>
+              (g.winner_username || "").toLowerCase().includes(search) ||
+              String(g.winner_id).includes(search) ||
+              String(g.card_id).includes(search) ||
+              g.id.toLowerCase().includes(search),
+          );
+        }
+
+        const paged = paginate(games, req.query.page, req.query.pageSize);
+        return res.status(200).json({
+          dataMode,
+          lobby: {
+            roundNumber: lobby.roundNumber,
+            secondsRemaining: lobby.secondsRemaining,
+            playersQueued: lobby.playersQueued,
+            cardsStaked: lobby.cardsStaked,
+            countdownEnd: lobby.countdownEnd,
+          },
+          activeRounds: lobby.activeRounds,
+          completedGames: { dataMode, ...paged },
+        });
+      } catch (err) {
+        console.error("Admin games error:", err);
+        return res.status(500).json({ error: "Failed to load games data." });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/games/reset-stakes",
+    requireAdmin("games:write"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        await ctx.clearLobbyStakes();
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "games.lobby_stakes_reset",
+          "lobby",
+          String(ctx.getLobbySnapshot().roundNumber),
+          { reason: "Manual administrator lobby reset" },
+        );
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Admin reset stakes error:", err);
+        return res.status(500).json({ error: "Failed to clear lobby stakes." });
+      }
+    },
+  );
+
+  // 4. OTP MONITORING (Zero OTP codes or secrets returned)
+  app.get(
+    "/api/admin/otp-monitoring",
+    requireAdmin("otp:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const statusFilter = String(req.query.status || "all");
+        const providerFilter = String(req.query.provider || "all");
+        const allEvents = await loadOtpEvents();
+        const vonageCfg = getVonageConfig();
+
+        const now = Date.now();
+        const requests24h = allEvents.filter(
+          (e) => now - new Date(e.created_at).getTime() <= 86_400_000,
+        ).length;
+        const verifiedCount = allEvents.filter((e) => e.status === "verified").length;
+        const failedCount = allEvents.filter((e) => e.status === "failed").length;
+        const totalRequests = allEvents.length;
+        const failureRatePercent =
+          totalRequests > 0 ? Number(((failedCount / totalRequests) * 100).toFixed(1)) : 0;
+
+        let filtered = allEvents;
+        if (statusFilter !== "all") {
+          filtered = filtered.filter((e) => e.status === statusFilter);
+        }
+        if (providerFilter !== "all") {
+          filtered = filtered.filter((e) => e.provider === providerFilter);
+        }
+
+        const dayLabels = buildLast7DaysLabels();
+        const hourlySeries: DailySeriesPoint[] = dayLabels.map((label) => ({
+          label,
+          value: allEvents.filter(
+            (e) => e.created_at.slice(5, 10) === label && e.status === "verified",
+          ).length,
+          secondaryValue: allEvents.filter(
+            (e) => e.created_at.slice(5, 10) === label && e.status === "failed",
+          ).length,
+        }));
+
+        const paged = paginate(filtered, req.query.page, req.query.pageSize);
+        return res.status(200).json({
+          dataMode,
+          providerStatus: {
+            vonageConfigured: vonageCfg.configured,
+            activeProvider: vonageCfg.configured ? "vonage" : "local_fallback",
+            brandName: vonageCfg.brandName,
+          },
+          metrics: {
+            totalRequests,
+            requests24h,
+            verifiedCount,
+            failedCount,
+            failureRatePercent,
+          },
+          hourlySeries,
+          events: { dataMode, ...paged },
+        });
+      } catch (err) {
+        console.error("Admin OTP monitoring error:", err);
+        return res.status(500).json({ error: "Failed to load OTP monitoring telemetry." });
+      }
+    },
+  );
+
+  // 5. TRANSACTIONS & PAYMENT PROOFS RECONCILIATION
+  app.get(
+    "/api/admin/transactions",
+    requireAdmin("transactions:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const typeFilter = String(req.query.type || "all");
+        const statusFilter = String(req.query.status || "all");
+        const search = String(req.query.search || "").trim().toLowerCase();
+
+        const [allTxs, paymentProofs] = await Promise.all([
+          loadTransactions(),
+          loadPaymentProofs(),
+        ]);
+
+        const totalVolume = allTxs
+          .filter((t) => t.status === "completed")
+          .reduce((sum, t) => sum + t.amount, 0);
+        const pendingItems = allTxs.filter((t) => t.status === "pending");
+        const confirmedCount = allTxs.filter((t) => t.status === "completed").length;
+        const failedCount = allTxs.filter((t) => t.status === "failed").length;
+
+        let filtered = allTxs;
+        if (typeFilter !== "all") {
+          filtered = filtered.filter((t) => {
+            if (typeFilter === "withdrawal") {
+              return t.type === "withdrawal" || t.type === "withdraw";
+            }
+            return t.type === typeFilter;
+          });
+        }
+        if (statusFilter !== "all") {
+          filtered = filtered.filter((t) => t.status === statusFilter);
+        }
+        if (search) {
+          filtered = filtered.filter(
+            (t) =>
+              t.id.toLowerCase().includes(search) ||
+              String(t.user_id).includes(search) ||
+              (t.username || "").toLowerCase().includes(search) ||
+              (t.external_ref || "").toLowerCase().includes(search),
+          );
+        }
+
+        const paged = paginate(filtered, req.query.page, req.query.pageSize);
+        return res.status(200).json({
+          dataMode,
+          summary: {
+            totalVolume,
+            pendingCount: pendingItems.length,
+            pendingAmount: pendingItems.reduce((sum, t) => sum + t.amount, 0),
+            confirmedCount,
+            failedCount,
+          },
+          transactions: { dataMode, ...paged },
+          paymentProofs,
+        });
+      } catch (err) {
+        console.error("Admin transactions error:", err);
+        return res.status(500).json({ error: "Failed to load transactions." });
+      }
+    },
+  );
+
+  app.patch(
+    "/api/admin/transactions/:id/reconcile",
+    requireAdmin("transactions:reconcile"),
+    async (req: AdminRequest, res: Response) => {
+      const schema = z.object({
+        status: z.enum(["completed", "failed", "pending"]),
+        note: z.string().max(300).optional(),
+        creditUserOnConfirm: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid reconciliation payload." });
+      }
+
+      const txId = String(req.params.id);
+      const nowIso = new Date().toISOString();
+
+      try {
+        if (ctx.supabase) {
+          const { data: txRow, error: txFetchErr } = await ctx.supabase
+            .from("transactions")
+            .select("*")
+            .eq("id", txId)
+            .maybeSingle();
+
+          if (txFetchErr) throw txFetchErr;
+          if (!txRow) return res.status(404).json({ error: "Transaction not found." });
+
+          const wasPendingDeposit =
+            txRow.type === "deposit" &&
+            txRow.status !== "completed" &&
+            parsed.data.status === "completed";
+
+          const { error: updErr } = await ctx.supabase
+            .from("transactions")
+            .update({
+              status: parsed.data.status,
+              reconciled_by: req.adminUser!.email,
+              reconciled_at: nowIso,
+              reconciliation_note: parsed.data.note || null,
+            })
+            .eq("id", txId);
+          if (updErr) throw updErr;
+
+          if (wasPendingDeposit && parsed.data.creditUserOnConfirm !== false) {
+            const { data: prof } = await ctx.supabase
+              .from("profiles")
+              .select("balance")
+              .eq("telegram_id", txRow.user_id)
+              .maybeSingle();
+            if (prof) {
+              await ctx.supabase
+                .from("profiles")
+                .update({
+                  balance: Number(prof.balance || 0) + Number(txRow.amount || 0),
+                  has_deposited: true,
+                  updated_at: nowIso,
+                })
+                .eq("telegram_id", txRow.user_id);
+            }
+          }
+        } else {
+          const tx = ctx.localTransactions.find((t) => String(t.id) === txId);
+          if (!tx) return res.status(404).json({ error: "Transaction not found." });
+
+          const wasPendingDeposit =
+            tx.type === "deposit" &&
+            tx.status !== "completed" &&
+            parsed.data.status === "completed";
+
+          tx.status = parsed.data.status;
+          tx.reconciled_by = req.adminUser!.email;
+          tx.reconciled_at = nowIso;
+          tx.reconciliation_note = parsed.data.note || "";
+
+          if (wasPendingDeposit && parsed.data.creditUserOnConfirm !== false) {
+            const prof = ctx.localProfiles.find(
+              (p) => p.telegram_id === Number(tx.user_id),
+            );
+            if (prof) {
+              prof.balance = Number((prof.balance + Number(tx.amount || 0)).toFixed(2));
+              prof.has_deposited = true;
+            }
+          }
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "transaction.reconciled",
+          "transaction",
+          txId,
+          parsed.data,
+        );
+
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Admin reconcile transaction error:", err);
+        return res.status(500).json({ error: "Failed to reconcile transaction." });
+      }
+    },
+  );
+
+  app.patch(
+    "/api/admin/payment-proofs/:id",
+    requireAdmin("transactions:reconcile"),
+    async (req: AdminRequest, res: Response) => {
+      const schema = z.object({
+        status: z.enum(["approved", "rejected"]),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid payment proof status." });
+      }
+
+      const proofId = String(req.params.id);
+      const nowIso = new Date().toISOString();
+
+      try {
+        if (ctx.supabase) {
+          const { error } = await ctx.supabase
+            .from("payment_proofs")
+            .update({
+              status: parsed.data.status,
+              reviewed_by: req.adminUser!.email,
+              reviewed_at: nowIso,
+            })
+            .eq("id", proofId);
+          if (error) throw error;
+        } else {
+          const proof = ctx.localPaymentProofs.find((p) => p.id === proofId);
+          if (!proof) return res.status(404).json({ error: "Payment proof not found." });
+          proof.status = parsed.data.status;
+          proof.reviewed_by = req.adminUser!.email;
+          proof.reviewed_at = nowIso;
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          `payment_proof.${parsed.data.status}`,
+          "payment_proof",
+          proofId,
+          {},
+        );
+
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Admin review payment proof error:", err);
+        return res.status(500).json({ error: "Failed to update payment proof." });
+      }
+    },
+  );
+
+  // 6. REPORTS
+  app.get(
+    "/api/admin/reports",
+    requireAdmin("reports:export"),
+    async (req: AdminRequest, res: Response) => {
+      const reportType = (String(req.query.type || "financial") as
+        | "financial"
+        | "users"
+        | "games"
+        | "otp");
+      const dateFrom = String(
+        req.query.dateFrom || new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10),
+      );
+      const dateTo = String(req.query.dateTo || new Date().toISOString().slice(0, 10));
+
+      const inRange = (iso: string) => {
+        const day = iso.slice(0, 10);
+        return day >= dateFrom && day <= dateTo;
+      };
+
+      try {
+        let columns: string[] = [];
+        let rows: Array<Record<string, string | number>> = [];
+        let summary: Record<string, string | number> = {};
+
+        if (reportType === "financial") {
+          const txs = (await loadTransactions()).filter((t) => inRange(t.created_at));
+          columns = ["ID", "Date", "User", "Type", "Provider", "Amount_ETB", "Status", "Reconciled_By"];
+          rows = txs.map((t) => ({
+            ID: t.id,
+            Date: t.created_at.slice(0, 19).replace("T", " "),
+            User: `${t.username || t.user_id}`,
+            Type: t.type,
+            Provider: t.payment_provider || "Platform",
+            Amount_ETB: t.amount,
+            Status: t.status,
+            Reconciled_By: t.reconciled_by || "-",
+          }));
+          summary = {
+            Total_Records: rows.length,
+            Deposits_ETB: txs
+              .filter((t) => t.type === "deposit" && t.status === "completed")
+              .reduce((s, t) => s + t.amount, 0),
+            Withdrawals_ETB: txs
+              .filter(
+                (t) =>
+                  (t.type === "withdrawal" || t.type === "withdraw") &&
+                  t.status === "completed",
+              )
+              .reduce((s, t) => s + t.amount, 0),
+            Pending_Count: txs.filter((t) => t.status === "pending").length,
+          };
+        } else if (reportType === "users") {
+          const users = (await loadUsers()).filter((u) => inRange(u.created_at));
+          columns = [
+            "Referral_ID",
+            "Username",
+            "Phone",
+            "Phone_Verified",
+            "Balance_ETB",
+            "Bonus_ETB",
+            "Deposited",
+            "Wins_After_Deposit",
+            "Status",
+            "Registered_At",
+          ];
+          rows = users.map((u) => ({
+            Referral_ID: u.referral_id,
+            Username: u.username,
+            Phone: u.phone || "N/A",
+            Phone_Verified: u.phone_verified ? "Yes" : "No",
+            Balance_ETB: u.balance,
+            Bonus_ETB: u.bonus_balance,
+            Deposited: u.has_deposited ? "Yes" : "No",
+            Wins_After_Deposit: u.games_won_after_deposit,
+            Status: u.account_status,
+            Registered_At: u.created_at.slice(0, 19).replace("T", " "),
+          }));
+          summary = {
+            Registered_Users: rows.length,
+            Verified_Phones: users.filter((u) => u.phone_verified).length,
+            Deposited_Players: users.filter((u) => u.has_deposited).length,
+            Total_User_Balances_ETB: users.reduce((s, u) => s + u.balance, 0),
+          };
+        } else if (reportType === "games") {
+          const games = (await loadCompletedGames()).filter((g) => inRange(g.created_at));
+          columns = [
+            "Game_ID",
+            "Mode",
+            "Winner",
+            "Card_ID",
+            "Players",
+            "Stake_Pool_ETB",
+            "Payout_ETB",
+            "House_Fee_ETB",
+            "Played_At",
+          ];
+          rows = games.map((g) => ({
+            Game_ID: g.id,
+            Mode: g.mode,
+            Winner: g.winner_username || g.winner_id,
+            Card_ID: g.card_id,
+            Players: g.player_count,
+            Stake_Pool_ETB: g.total_stake_pool,
+            Payout_ETB: g.prize_amount,
+            House_Fee_ETB: g.house_fee,
+            Played_At: g.created_at.slice(0, 19).replace("T", " "),
+          }));
+          summary = {
+            Total_Rounds: rows.length,
+            Total_Payouts_ETB: games.reduce((s, g) => s + g.prize_amount, 0),
+            Total_House_Fee_ETB: games.reduce((s, g) => s + g.house_fee, 0),
+          };
+        } else {
+          const events = (await loadOtpEvents()).filter((o) => inRange(o.created_at));
+          columns = ["Event_ID", "Recipient", "Provider", "Status", "Error_Code", "Timestamp"];
+          rows = events.map((e) => ({
+            Event_ID: e.id,
+            Recipient: e.masked_recipient,
+            Provider: e.provider,
+            Status: e.status,
+            Error_Code: e.error_code || "-",
+            Timestamp: e.created_at.slice(0, 19).replace("T", " "),
+          }));
+          summary = {
+            Total_Events: rows.length,
+            Verified: events.filter((e) => e.status === "verified").length,
+            Failed: events.filter((e) => e.status === "failed").length,
+          };
+        }
+
+        const csvContent = buildCsv(columns, rows);
+        return res.status(200).json({
+          dataMode,
+          reportType,
+          dateFrom,
+          dateTo,
+          summary,
+          columns,
+          rows,
+          csvContent,
+        });
+      } catch (err) {
+        console.error("Admin report error:", err);
+        return res.status(500).json({ error: "Failed to generate report." });
+      }
+    },
+  );
+
+  // 7. SETTINGS & RBAC ADMIN MANAGEMENT
+  app.get(
+    "/api/admin/settings",
+    requireAdmin("settings:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        let teamMembers: AdminTeamMember[] = [];
+        if (ctx.supabase) {
+          const { data, error } = await ctx.supabase
+            .from("admin_users")
+            .select("id, email, full_name, role, permissions, is_active, last_login_at, created_at")
+            .order("created_at", { ascending: true });
+          if (error) throw error;
+          teamMembers = (data || []).map((m) => ({
+            id: String(m.id),
+            email: m.email,
+            full_name: m.full_name,
+            role: m.role as AdminRole,
+            permissions: Array.isArray(m.permissions)
+              ? (m.permissions as AdminPermission[])
+              : ADMIN_ROLE_PERMISSIONS[m.role as AdminRole] || [],
+            is_active: Boolean(m.is_active),
+            last_login_at: m.last_login_at || null,
+            created_at: m.created_at,
+          }));
+        } else {
+          teamMembers = localAdmins.map(({ password: _pw, ...rest }) => {
+            void _pw;
+            return rest;
+          });
+        }
+
+        const vonageCfg = getVonageConfig();
+        return res.status(200).json({
+          dataMode,
+          currentAdmin: req.adminUser!,
+          teamMembers,
+          roleMatrix: ADMIN_ROLE_PERMISSIONS,
+          services: {
+            supabaseUrlConfigured: Boolean(ctx.supabaseUrl && ctx.supabaseUrl.startsWith("http")),
+            supabaseAnonConfigured: Boolean(
+              ctx.supabaseAnonKey && ctx.supabaseAnonKey !== "your_supabase_anon_key",
+            ),
+            supabaseServiceRoleConfigured: ctx.isSupabaseReady,
+            vonageVerifyConfigured: vonageCfg.configured,
+            geminiServerConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+            adminSessionSecretConfigured: Boolean(
+              process.env.ADMIN_SESSION_SECRET &&
+                process.env.ADMIN_SESSION_SECRET.trim().length >= 16,
+            ),
+          },
+          platformRules: {
+            depositProviders: ["Telebirr", "CBE Birr"],
+            payoutPhone: APP_CONFIG.WALLET.DEPOSIT_PHONES.STANDARD[0],
+            minDepositEtb: 30,
+            minWithdrawalEtb: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB,
+            withdrawalHours: `${APP_CONFIG.WALLET.WITHDRAWAL_START_HOUR}:00 AM – ${APP_CONFIG.WALLET.WITHDRAWAL_END_HOUR - 12}:00 PM`,
+            newUserBonusEtb: APP_CONFIG.BONUS.NEW_USER_ETB,
+            inviteBonusEtb: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
+            bonusMinWinsAfterDeposit: APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT,
+            houseFeePercent: Math.round(APP_CONFIG.GAME.HOUSE_FEE_PERCENT * 100),
+            roundSeconds: APP_CONFIG.GAME.MATCHMAKING_SECONDS,
+            transferFeePercent: Math.round(APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT * 100),
+          },
+        });
+      } catch (err) {
+        console.error("Admin settings error:", err);
+        return res.status(500).json({ error: "Failed to load admin settings." });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/settings/admins",
+    requireAdmin("settings:write"),
+    async (req: AdminRequest, res: Response) => {
+      if (req.adminUser!.role !== "super_admin") {
+        return res.status(403).json({ error: "Only super_admin can add administrator accounts." });
+      }
+
+      const schema = z.object({
+        email: z.string().email(),
+        full_name: z.string().min(2).max(80),
+        role: z.enum(["super_admin", "admin", "finance_ops", "support_agent", "auditor"]),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid administrator account payload." });
+      }
+
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const permissions = ADMIN_ROLE_PERMISSIONS[parsed.data.role];
+
+      try {
+        if (ctx.supabase) {
+          const { data, error } = await ctx.supabase
+            .from("admin_users")
+            .insert([
+              {
+                email: normalizedEmail,
+                full_name: parsed.data.full_name.trim(),
+                role: parsed.data.role,
+                permissions,
+                is_active: true,
+                created_by: req.adminUser!.email,
+              },
+            ])
+            .select("id")
+            .single();
+          if (error) throw error;
+          await recordAuditLog(
+            req,
+            req.adminUser!,
+            "admin.created",
+            "admin_users",
+            String(data.id),
+            { email: normalizedEmail, role: parsed.data.role },
+          );
+        } else {
+          if (localAdmins.some((a) => a.email === normalizedEmail)) {
+            return res.status(409).json({ error: "Admin email already exists." });
+          }
+          const newId = `admin-local-${Date.now()}`;
+          localAdmins.push({
+            id: newId,
+            email: normalizedEmail,
+            full_name: parsed.data.full_name.trim(),
+            password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Admin@Ethio2026!",
+            role: parsed.data.role,
+            permissions,
+            is_active: true,
+            created_at: new Date().toISOString(),
+          });
+          await recordAuditLog(req, req.adminUser!, "admin.created", "admin_users", newId, {
+            email: normalizedEmail,
+            role: parsed.data.role,
+          });
+        }
+
+        return res.status(201).json({ success: true });
+      } catch (err) {
+        console.error("Create admin error:", err);
+        return res.status(500).json({ error: "Failed to create admin user." });
+      }
+    },
+  );
+
+  app.patch(
+    "/api/admin/settings/admins/:id",
+    requireAdmin("settings:write"),
+    async (req: AdminRequest, res: Response) => {
+      if (req.adminUser!.role !== "super_admin") {
+        return res.status(403).json({ error: "Only super_admin can modify admin roles." });
+      }
+
+      const schema = z.object({
+        role: z
+          .enum(["super_admin", "admin", "finance_ops", "support_agent", "auditor"])
+          .optional(),
+        is_active: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid admin update payload." });
+      }
+
+      const targetId = String(req.params.id);
+      if (targetId === req.adminUser!.id && parsed.data.is_active === false) {
+        return res.status(400).json({ error: "You cannot deactivate your own active session." });
+      }
+
+      try {
+        const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (parsed.data.role) {
+          updates.role = parsed.data.role;
+          updates.permissions = ADMIN_ROLE_PERMISSIONS[parsed.data.role];
+        }
+        if (parsed.data.is_active !== undefined) {
+          updates.is_active = parsed.data.is_active;
+        }
+
+        if (ctx.supabase) {
+          const { error } = await ctx.supabase
+            .from("admin_users")
+            .update(updates)
+            .eq("id", targetId);
+          if (error) throw error;
+        } else {
+          const target = localAdmins.find((a) => a.id === targetId);
+          if (!target) return res.status(404).json({ error: "Admin member not found." });
+          if (parsed.data.role) {
+            target.role = parsed.data.role;
+            target.permissions = ADMIN_ROLE_PERMISSIONS[parsed.data.role];
+          }
+          if (parsed.data.is_active !== undefined) {
+            target.is_active = parsed.data.is_active;
+          }
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "admin.updated",
+          "admin_users",
+          targetId,
+          parsed.data,
+        );
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Update admin role error:", err);
+        return res.status(500).json({ error: "Failed to update admin role." });
+      }
+    },
+  );
+
+  // 8. AUDIT LOGS
+  app.get(
+    "/api/admin/audit-logs",
+    requireAdmin("audit:read"),
+    async (req: AdminRequest, res: Response) => {
+      try {
+        const search = String(req.query.search || "").trim().toLowerCase();
+        const actionFilter = String(req.query.action || "all");
+        let logs = await loadAuditLogs();
+
+        if (actionFilter !== "all") {
+          logs = logs.filter((l) => l.action.startsWith(actionFilter));
+        }
+        if (search) {
+          logs = logs.filter(
+            (l) =>
+              l.actor_email.toLowerCase().includes(search) ||
+              l.action.toLowerCase().includes(search) ||
+              l.target_type.toLowerCase().includes(search) ||
+              l.target_id.toLowerCase().includes(search),
+          );
+        }
+
+        const paged = paginate(logs, req.query.page, req.query.pageSize);
+        return res.status(200).json({ dataMode, ...paged });
+      } catch (err) {
+        console.error("Admin audit logs error:", err);
+        return res.status(500).json({ error: "Failed to load audit logs." });
+      }
+    },
+  );
+
+  // Harden /api/sql/execute behind server-verified admin authentication
+  app.post("/api/sql/execute", requireAdmin("settings:write"), async (req: AdminRequest, res: Response) => {
+    try {
+      const { query } = req.body as { query?: string };
+      if (!query || !query.trim()) {
+        return res.status(400).json({ error: "Query is required" });
+      }
+      if (!ctx.supabase) {
+        return res.status(200).json({
+          result: ctx.localProfiles.map((p) => ({
+            id: p.id,
+            telegram_id: p.telegram_id,
+            username: p.username,
+            balance: p.balance,
+            bonus_balance: p.bonus_balance,
+            account_status: p.account_status || "active",
+          })),
+        });
+      }
+      return res.status(400).json({
+        error: "Direct raw SQL execution is disabled for security. Use Supabase SQL Editor or the Admin Dashboard views.",
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+};

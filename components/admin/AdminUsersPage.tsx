@@ -1,0 +1,399 @@
+import React, { useEffect, useState, useCallback } from "react";
+import { Search, UserCheck, Ban, AlertTriangle, X, ShieldCheck } from "lucide-react";
+import { fetchAdminUsers, updateAdminUser } from "../../services/adminApi";
+import type { AdminSessionUser, AdminUserRecord, PaginatedResponse } from "../../types/admin";
+import { PaginationBar, StatusLabel } from "./AdminCharts";
+
+interface AdminUsersPageProps {
+  admin: AdminSessionUser;
+}
+
+const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
+  const canWrite =
+    admin.role === "super_admin" || admin.permissions.includes("users:write");
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [verifiedFilter, setVerifiedFilter] = useState("all");
+  const [depositedFilter, setDepositedFilter] = useState("all");
+  const [page, setPage] = useState(1);
+
+  const [data, setData] = useState<PaginatedResponse<AdminUserRecord> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedUser, setSelectedUser] = useState<AdminUserRecord | null>(null);
+  const [mutatingId, setMutatingId] = useState<number | null>(null);
+
+  const loadUsers = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchAdminUsers({
+        search: search.trim(),
+        status: statusFilter,
+        verified: verifiedFilter,
+        deposited: depositedFilter,
+        page,
+        pageSize: 12,
+      });
+      setData(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load users.");
+    } finally {
+      setLoading(false);
+    }
+  }, [search, statusFilter, verifiedFilter, depositedFilter, page]);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers]);
+
+  const handleUpdateUser = async (
+    telegramId: number,
+    updates: { account_status?: "active" | "suspended" | "flagged"; phone_verified?: boolean },
+  ) => {
+    if (!canWrite) return;
+    setMutatingId(telegramId);
+    try {
+      await updateAdminUser(telegramId, updates);
+      await loadUsers();
+      if (selectedUser?.telegram_id === telegramId) {
+        setSelectedUser((prev) => (prev ? { ...prev, ...updates } : null));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update user.");
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-bold text-white tracking-tight">Player Accounts</h2>
+        <p className="text-xs text-slate-400 mt-0.5">
+          Search users by username, phone, or 5-digit referral ID. Inspect bonus withdrawal progress (2 wins after deposit) and moderate accounts.
+        </p>
+      </div>
+
+      {/* Filters Card */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 text-slate-900 flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[220px]">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search username, +251 phone, or 5-digit ID..."
+            className="w-full h-10 pl-10 pr-3 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
+          />
+        </div>
+
+        <select
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value);
+            setPage(1);
+          }}
+          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+        >
+          <option value="all">All Statuses</option>
+          <option value="active">Active</option>
+          <option value="suspended">Suspended</option>
+          <option value="flagged">Flagged</option>
+        </select>
+
+        <select
+          value={verifiedFilter}
+          onChange={(e) => {
+            setVerifiedFilter(e.target.value);
+            setPage(1);
+          }}
+          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+        >
+          <option value="all">Phone: All</option>
+          <option value="verified">Phone Verified</option>
+          <option value="unverified">Unverified</option>
+        </select>
+
+        <select
+          value={depositedFilter}
+          onChange={(e) => {
+            setDepositedFilter(e.target.value);
+            setPage(1);
+          }}
+          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+        >
+          <option value="all">Deposits: All</option>
+          <option value="yes">Deposited</option>
+          <option value="no">Bonus Only</option>
+        </select>
+      </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-4 text-xs text-red-700 font-medium">
+          {error}
+        </div>
+      )}
+
+      {/* Users Table Card */}
+      <div className="bg-white rounded-2xl border border-slate-200 text-slate-900 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <th className="py-3.5 px-5">User / 5-Digit ID</th>
+                <th className="py-3.5 px-4">Phone Verification</th>
+                <th className="py-3.5 px-4 text-right">Main / Bonus (ETB)</th>
+                <th className="py-3.5 px-4 text-right">Wins After Deposit</th>
+                <th className="py-3.5 px-4">Registered</th>
+                <th className="py-3.5 px-4">Status</th>
+                <th className="py-3.5 px-5 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-sm">
+              {loading && !data ? (
+                [1, 2, 3, 4].map((row) => (
+                  <tr key={row}>
+                    <td colSpan={7} className="py-4 px-5">
+                      <div className="h-5 bg-slate-100 rounded animate-pulse" />
+                    </td>
+                  </tr>
+                ))
+              ) : !data || data.items.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
+                    No players matched the selected filters.
+                  </td>
+                </tr>
+              ) : (
+                data.items.map((u) => (
+                  <tr key={u.id} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="py-3.5 px-5">
+                      <div className="font-semibold text-slate-900">{u.username}</div>
+                      <div className="text-xs font-mono tabular-nums text-slate-500">
+                        ID: {u.referral_id}
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <div className="font-mono text-xs text-slate-700 tabular-nums">
+                        {u.phone || "Not linked"}
+                      </div>
+                      <StatusLabel
+                        tone={u.phone_verified ? "success" : "warning"}
+                        label={u.phone_verified ? "Verified" : "Unverified"}
+                      />
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono tabular-nums">
+                      <div className="font-semibold text-slate-900">
+                        {u.balance.toLocaleString()}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        +{u.bonus_balance.toLocaleString()} bonus
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono tabular-nums text-xs">
+                      <span className="font-semibold text-slate-900">
+                        {u.games_won_after_deposit} / 2
+                      </span>
+                      <div className="text-slate-500">
+                        {u.has_deposited ? "Deposited" : "No deposit"}
+                      </div>
+                    </td>
+                    <td className="py-3.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                      {new Date(u.created_at).toLocaleDateString()}
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <StatusLabel
+                        tone={
+                          u.account_status === "active"
+                            ? "success"
+                            : u.account_status === "flagged"
+                              ? "warning"
+                              : "danger"
+                        }
+                        label={u.account_status}
+                      />
+                    </td>
+                    <td className="py-3.5 px-5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedUser(u)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                      >
+                        Inspect
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {data && (
+          <PaginationBar
+            page={data.page}
+            totalPages={data.totalPages}
+            total={data.total}
+            pageSize={data.pageSize}
+            onPageChange={setPage}
+          />
+        )}
+      </div>
+
+      {/* User Detail Modal Drawer */}
+      {selectedUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-end"
+          onClick={() => setSelectedUser(null)}
+        >
+          <div
+            className="w-full max-w-md h-full bg-white text-slate-900 p-6 overflow-y-auto shadow-2xl flex flex-col justify-between"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-6">
+              <div className="flex items-start justify-between border-b border-slate-200 pb-4">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900">{selectedUser.username}</h3>
+                  <p className="text-xs font-mono text-slate-500 mt-0.5">
+                    Referral ID: {selectedUser.referral_id} · DB ID: {selectedUser.id}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedUser(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 text-sm">
+                <div>
+                  <div className="text-xs text-slate-500">Main Balance</div>
+                  <div className="font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                    {selectedUser.balance.toLocaleString()} ETB
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Bonus Balance</div>
+                  <div className="font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                    {selectedUser.bonus_balance.toLocaleString()} ETB
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Games Played / Won</div>
+                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                    {selectedUser.games_played} / {selectedUser.games_won}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Bonus Withdrawal Rule</div>
+                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                    {selectedUser.has_deposited ? "Deposited" : "No Deposit"} ·{" "}
+                    {selectedUser.games_won_after_deposit}/2 wins
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Referrals Invited</div>
+                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                    {selectedUser.referrals_count} users
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">Phone</div>
+                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                    {selectedUser.phone || "N/A"}
+                  </div>
+                </div>
+              </div>
+
+              {canWrite ? (
+                <div className="border-t border-slate-200 pt-5 space-y-3">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Moderation & Verification Actions
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <button
+                      type="button"
+                      disabled={mutatingId === selectedUser.telegram_id}
+                      onClick={() =>
+                        void handleUpdateUser(selectedUser.telegram_id, {
+                          phone_verified: !selectedUser.phone_verified,
+                        })
+                      }
+                      className="w-full py-2.5 px-4 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center justify-center gap-2"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                      {selectedUser.phone_verified
+                        ? "Mark Phone Unverified"
+                        : "Verify Player Phone"}
+                    </button>
+
+                    {selectedUser.account_status !== "active" && (
+                      <button
+                        type="button"
+                        disabled={mutatingId === selectedUser.telegram_id}
+                        onClick={() =>
+                          void handleUpdateUser(selectedUser.telegram_id, {
+                            account_status: "active",
+                          })
+                        }
+                        className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 flex items-center justify-center gap-2"
+                      >
+                        <UserCheck className="w-4 h-4" />
+                        Restore Active Status
+                      </button>
+                    )}
+
+                    {selectedUser.account_status !== "flagged" && (
+                      <button
+                        type="button"
+                        disabled={mutatingId === selectedUser.telegram_id}
+                        onClick={() =>
+                          void handleUpdateUser(selectedUser.telegram_id, {
+                            account_status: "flagged",
+                          })
+                        }
+                        className="w-full py-2.5 px-4 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 flex items-center justify-center gap-2"
+                      >
+                        <AlertTriangle className="w-4 h-4" />
+                        Flag Account for Review
+                      </button>
+                    )}
+
+                    {selectedUser.account_status !== "suspended" && (
+                      <button
+                        type="button"
+                        disabled={mutatingId === selectedUser.telegram_id}
+                        onClick={() =>
+                          void handleUpdateUser(selectedUser.telegram_id, {
+                            account_status: "suspended",
+                          })
+                        }
+                        className="w-full py-2.5 px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 flex items-center justify-center gap-2"
+                      >
+                        <Ban className="w-4 h-4" />
+                        Suspend Account
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="border-t border-slate-200 pt-4 text-xs text-slate-500">
+                  Read-only role: you need <code className="font-mono">users:write</code> permission to modify account statuses.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default AdminUsersPage;
