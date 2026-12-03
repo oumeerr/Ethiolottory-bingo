@@ -2945,7 +2945,8 @@ Guidelines:
   });
 
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (req.path.startsWith("/api")) {
+    const isApi = req.originalUrl?.includes("/api") || req.path.startsWith("/api");
+    if (isApi) {
       const msg = err instanceof Error ? err.message : "Internal server error";
       return res.status(500).json({ error: msg });
     }
@@ -2962,7 +2963,7 @@ Guidelines:
   } else if (isProd) {
     const distPath = path.resolve(__dirname, "dist");
     app.use(express.static(distPath));
-    app.get("/{*splat}", (_req: Request, res: Response) => {
+    app.get(/.*/, (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
