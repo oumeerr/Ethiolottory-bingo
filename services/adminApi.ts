@@ -13,34 +13,22 @@ import type {
   PaginatedResponse,
 } from "../types/admin";
 
-const ADMIN_TOKEN_STORAGE_KEY = "el_admin_bearer_token";
+let memoryAdminToken = "";
 
 export class AdminApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  needsSetup?: boolean;
+  constructor(status: number, message: string, needsSetup?: boolean) {
     super(message);
     this.status = status;
+    this.needsSetup = needsSetup;
   }
 }
 
-export const getStoredAdminToken = (): string => {
-  try {
-    return sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || "";
-  } catch {
-    return "";
-  }
-};
+export const getStoredAdminToken = (): string => memoryAdminToken;
 
 export const setStoredAdminToken = (token: string | null) => {
-  try {
-    if (token) {
-      sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
-    } else {
-      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors in restricted environments
-  }
+  memoryAdminToken = token || "";
 };
 
 async function adminFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -59,12 +47,19 @@ async function adminFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
     headers,
   });
 
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    needsSetup?: boolean;
+  } & T;
   if (!res.ok) {
     if (res.status === 401) {
       setStoredAdminToken(null);
     }
-    throw new AdminApiError(res.status, data.error || `Request failed (${res.status})`);
+    throw new AdminApiError(
+      res.status,
+      data.error || `Request failed (${res.status})`,
+      data.needsSetup,
+    );
   }
   return data;
 }
@@ -73,8 +68,26 @@ export async function getAdminAuthStatus(): Promise<{
   dataMode: AdminDataMode;
   supabaseConfigured: boolean;
   vonageConfigured: boolean;
+  needsSetup: boolean;
 }> {
   return adminFetch("/api/admin/auth/status");
+}
+
+export async function adminClaimFirstRun(
+  email: string,
+  password: string,
+  fullName?: string,
+): Promise<{ admin: AdminSessionUser; token: string; dataMode: AdminDataMode }> {
+  const res = await adminFetch<{
+    admin: AdminSessionUser;
+    token: string;
+    dataMode: AdminDataMode;
+  }>("/api/admin/auth/claim", {
+    method: "POST",
+    body: JSON.stringify({ email, password, fullName }),
+  });
+  setStoredAdminToken(res.token);
+  return res;
 }
 
 export async function adminLoginWithCredentials(
@@ -147,11 +160,24 @@ export async function fetchAdminUsers(params: {
 
 export async function updateAdminUser(
   telegramId: number,
-  payload: { account_status?: "active" | "suspended" | "flagged"; phone_verified?: boolean },
+  payload: {
+    account_status?: "active" | "suspended" | "flagged";
+    phone_verified?: boolean;
+    balance_adjustment?: number;
+    bonus_adjustment?: number;
+    mark_deposited?: boolean;
+    adjustment_note?: string;
+  },
 ): Promise<{ success: boolean }> {
   return adminFetch(`/api/admin/users/${telegramId}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAdminUser(telegramId: number): Promise<{ success: boolean }> {
+  return adminFetch(`/api/admin/users/${telegramId}`, {
+    method: "DELETE",
   });
 }
 
@@ -216,10 +242,11 @@ export async function reconcileAdminTransaction(
 export async function reviewAdminPaymentProof(
   proofId: string,
   status: "approved" | "rejected",
-): Promise<{ success: boolean }> {
+  options?: { amount?: number; note?: string; creditUser?: boolean },
+): Promise<{ success: boolean; creditedAmount?: number }> {
   return adminFetch(`/api/admin/payment-proofs/${encodeURIComponent(proofId)}`, {
     method: "PATCH",
-    body: JSON.stringify({ status }),
+    body: JSON.stringify({ status, ...(options || {}) }),
   });
 }
 

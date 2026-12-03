@@ -39,19 +39,16 @@ const Sidebar: React.FC<SidebarProps> = ({
       <div className="relative w-80 h-full bg-hb-surface shadow-[25px_0_50px_-12px_rgba(0,0,0,0.5)] flex flex-col slide-in-left border-r border-hb-border">
         <div className="bg-[#121212] p-10 text-white relative overflow-hidden border-b border-hb-border">
           <div className="relative z-10 flex flex-col items-center">
-            <div className="w-24 h-24 rounded-[2rem] bg-orange-600/20 p-4 mb-5 shadow-inner border border-orange-500/30 flex items-center justify-center">
-              <div className="flex font-black text-4xl italic tracking-tighter">
-                <span className="text-green-500">E</span>
-                <span className="text-yellow-400">L</span>
-                <span className="text-red-500">B</span>
-              </div>
+            <div className="w-24 h-24 rounded-[2rem] bg-sky-500/10 p-3 mb-4 shadow-inner border border-sky-400/25 flex items-center justify-center">
+              <img
+                src="/assets/ethiolottory-logo.png"
+                alt={t("brandFullName")}
+                className="w-full h-full object-contain drop-shadow-[0_6px_16px_rgba(56,189,248,0.3)]"
+              />
             </div>
-            <div className="flex flex-col items-center leading-none font-black tracking-tight italic uppercase drop-shadow-sm">
-              <div className="text-xl">
-                <span className="text-green-500">ETHIO</span>
-                <span className="text-yellow-400">LOTTORY</span>
-              </div>
-              <span className="text-red-500 text-2xl">BINGO</span>
+            <div className="flex flex-col items-center leading-tight font-black tracking-tight italic uppercase drop-shadow-[0_2px_10px_rgba(56,189,248,0.35)] text-center">
+              <span className="text-xl text-sky-400">{t("brandPrimary")}</span>
+              <span className="text-2xl text-sky-300">{t("brandSecondary")}</span>
             </div>
             <div className="text-[11px] font-black uppercase opacity-60 tracking-widest mt-1">
               {t("masterTierPlayer")}
@@ -109,6 +106,15 @@ const Sidebar: React.FC<SidebarProps> = ({
               />
               {user.isAdmin && (
                 <>
+                  <SidebarLink
+                    icon="fa-shield-alt"
+                    color="text-hb-gold"
+                    bg="bg-[#121212] group-hover:bg-hb-gold group-hover:text-hb-blueblack"
+                    label={t("adminPortal")}
+                    onClick={() => {
+                      window.location.href = "/admin";
+                    }}
+                  />
                   <SidebarLink
                     icon="fa-bullhorn"
                     color="text-white"

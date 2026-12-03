@@ -1,5 +1,14 @@
-import React, { useState, useEffect, useRef } from "react";
-import { View, Language, User, SupabaseProfile, GameLobbyState } from "./types";
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import { RefreshCw } from "lucide-react";
+import {
+  View,
+  Language,
+  User,
+  SupabaseProfile,
+  GameLobbyState,
+  Transaction,
+  PaymentProofItem,
+} from "./types";
 import { createTranslator, LANGUAGE_META } from "./services/i18n";
 import { supabase } from "./services/supabaseClient";
 import { getUserReferralId } from "./lib/utils";
@@ -77,7 +86,8 @@ const PlayerApp: React.FC = () => {
       telegram_id: 0,
       referral_id: "10000",
       username: "Guest_Player",
-      mobile: "N/A",
+      mobile: "",
+      phone: "",
       balance: 25,
       bonus_balance: 0,
       games_played: 0,
@@ -98,7 +108,267 @@ const PlayerApp: React.FC = () => {
     }
   }, []);
 
-  // Realtime Data Subscription
+  const [syncedTransactions, setSyncedTransactions] = useState<Transaction[]>([]);
+  const [syncedPaymentProofs, setSyncedPaymentProofs] = useState<PaymentProofItem[]>([]);
+  const [liveNotif, setLiveNotif] = useState<{
+    id: string;
+    type: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
+
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pullDistance, setPullDistance] = useState(0);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const notifFiredInSyncRef = useRef(false);
+
+  const syncBaselineReadyRef = useRef(false);
+  const prevTxStatusMapRef = useRef<Map<string, string>>(new Map());
+  const prevProofStatusMapRef = useRef<Map<string, string>>(new Map());
+  const prevProfileSnapshotRef = useRef<{
+    userId: number;
+    balance: number;
+    bonus_balance: number;
+    phone_verified: boolean;
+    account_status: "active" | "suspended" | "flagged";
+  } | null>(null);
+
+  const showLiveNotification = useCallback(
+    (type: "success" | "warning" | "error", text: string) => {
+      notifFiredInSyncRef.current = true;
+      setLiveNotif({ id: `${Date.now()}`, type, text });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!liveNotif) return;
+    const timer = setTimeout(() => setLiveNotif(null), 6500);
+    return () => clearTimeout(timer);
+  }, [liveNotif]);
+
+  const syncPlayerData = useCallback(async () => {
+    const effectiveUserId = Number(user.telegram_id || user.id);
+    if (!isAuthenticated || user.id === "guest" || !effectiveUserId || Number.isNaN(effectiveUserId)) {
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/player/sync/${effectiveUserId}`);
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !contentType.includes("application/json")) return;
+      const data = (await res.json()) as {
+        profile?: SupabaseProfile & {
+          phone_verified?: boolean;
+          account_status?: "active" | "suspended" | "flagged";
+        };
+        transactions?: Transaction[];
+        paymentProofs?: PaymentProofItem[];
+      };
+
+      const incomingProfile = data.profile;
+      const incomingTxs = Array.isArray(data.transactions) ? data.transactions : [];
+      const incomingProofs = Array.isArray(data.paymentProofs) ? data.paymentProofs : [];
+      const tr = createTranslator(lang);
+
+      if (incomingProfile) {
+        const nextBal = Number(incomingProfile.balance ?? 0);
+        const nextBon = Number(incomingProfile.bonus_balance ?? 0);
+        const nextVerified = Boolean(incomingProfile.phone_verified);
+        const nextStatus = incomingProfile.account_status || "active";
+
+        const isSameUserBaseline =
+          syncBaselineReadyRef.current &&
+          prevProfileSnapshotRef.current?.userId === effectiveUserId;
+
+        if (isSameUserBaseline && prevProfileSnapshotRef.current) {
+          const prevSnap = prevProfileSnapshotRef.current;
+
+          // Detect transaction status transitions (e.g., pending deposit -> completed/failed)
+          let txNotifiedBalance = false;
+          for (const tx of incomingTxs) {
+            const oldStatus = prevTxStatusMapRef.current.get(tx.id);
+            if (oldStatus && oldStatus !== tx.status) {
+              if (tx.type === "deposit" && tx.status === "completed") {
+                showLiveNotification(
+                  "success",
+                  tr("depositConfirmedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+                txNotifiedBalance = true;
+              } else if (tx.type === "deposit" && tx.status === "failed") {
+                showLiveNotification(
+                  "error",
+                  tr("depositRejectedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+              } else if (
+                (tx.type === "withdrawal" || tx.type === "withdraw") &&
+                tx.status === "completed"
+              ) {
+                showLiveNotification(
+                  "success",
+                  tr("withdrawalCompletedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+              } else if (
+                (tx.type === "withdrawal" || tx.type === "withdraw") &&
+                tx.status === "failed"
+              ) {
+                showLiveNotification(
+                  "warning",
+                  tr("withdrawalRefundedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+                txNotifiedBalance = true;
+              }
+            }
+          }
+
+          // Detect payment proof review transitions
+          for (const proof of incomingProofs) {
+            const oldProofStatus = prevProofStatusMapRef.current.get(proof.id);
+            if (oldProofStatus && oldProofStatus !== proof.status) {
+              if (proof.status === "approved") {
+                showLiveNotification(
+                  "success",
+                  tr("proofApprovedNotif", { ref: proof.ref_id }),
+                );
+                txNotifiedBalance = true;
+              } else if (proof.status === "rejected") {
+                showLiveNotification(
+                  "error",
+                  tr("proofRejectedNotif", { ref: proof.ref_id }),
+                );
+              }
+            }
+          }
+
+          if (!txNotifiedBalance && Math.abs(nextBal - prevSnap.balance) >= 0.01) {
+            const recentAdminAdj = incomingTxs.find(
+              (t) =>
+                t.reconciled_at &&
+                (t.payment_provider === "Admin Adjustment" ||
+                  t.metadata?.reason ||
+                  t.reconciliation_note) &&
+                Date.now() - new Date(t.reconciled_at).getTime() < 20_000,
+            );
+            if (recentAdminAdj) {
+              showLiveNotification(
+                nextBal > prevSnap.balance ? "success" : "warning",
+                tr("balanceUpdatedNotif", { balance: nextBal.toLocaleString() }),
+              );
+            }
+          }
+
+          if (Math.abs(nextBon - prevSnap.bonus_balance) >= 0.01) {
+            const recentBonusAdj = incomingTxs.find(
+              (t) =>
+                t.type === "referral_bonus" &&
+                t.payment_provider === "Admin Bonus" &&
+                t.reconciled_at &&
+                Date.now() - new Date(t.reconciled_at).getTime() < 20_000,
+            );
+            if (recentBonusAdj) {
+              showLiveNotification(
+                "success",
+                tr("bonusUpdatedNotif", { bonus: nextBon.toLocaleString() }),
+              );
+            }
+          }
+
+          if (!prevSnap.phone_verified && nextVerified) {
+            showLiveNotification("success", tr("phoneVerifiedNotif"));
+          }
+
+          if (prevSnap.account_status !== nextStatus) {
+            if (nextStatus === "flagged") {
+              showLiveNotification("warning", tr("accountFlaggedNotice"));
+            } else if (nextStatus === "suspended") {
+              showLiveNotification("error", tr("accountSuspendedNotice"));
+            }
+          }
+        }
+
+        prevProfileSnapshotRef.current = {
+          userId: effectiveUserId,
+          balance: nextBal,
+          bonus_balance: nextBon,
+          phone_verified: nextVerified,
+          account_status: nextStatus,
+        };
+        prevTxStatusMapRef.current = new Map(incomingTxs.map((tx) => [tx.id, tx.status]));
+        prevProofStatusMapRef.current = new Map(
+          incomingProofs.map((p) => [p.id, p.status]),
+        );
+        syncBaselineReadyRef.current = true;
+
+        setUser((prev) => {
+          const cleanPhone =
+            incomingProfile.phone && incomingProfile.phone !== "N/A"
+              ? incomingProfile.phone
+              : prev.phone || "";
+          return {
+            ...prev,
+            id: incomingProfile.id || prev.id,
+            telegram_id: incomingProfile.telegram_id || prev.telegram_id,
+            referral_id:
+              incomingProfile.referral_id ||
+              String(incomingProfile.telegram_id || prev.telegram_id),
+            username: incomingProfile.username ?? prev.username,
+            balance: nextBal,
+            bonus_balance: nextBon,
+            games_played: incomingProfile.games_played ?? prev.games_played,
+            has_deposited: incomingProfile.has_deposited ?? prev.has_deposited,
+            games_won: incomingProfile.games_won ?? prev.games_won,
+            mobile: cleanPhone,
+            phone: cleanPhone,
+            email: incomingProfile.email ?? prev.email,
+            referrals: incomingProfile.referrals_count ?? prev.referrals,
+            referrer_id: incomingProfile.referrer_id ?? prev.referrer_id,
+            games_won_after_deposit:
+              incomingProfile.games_won_after_deposit ?? prev.games_won_after_deposit,
+            phone_verified: nextVerified,
+            account_status: nextStatus,
+            isAdmin: incomingProfile.is_admin ?? prev.isAdmin,
+          };
+        });
+      }
+
+      setSyncedTransactions(incomingTxs);
+      setSyncedPaymentProofs(incomingProofs);
+    } catch {
+      // Silent retry on next poll tick
+    }
+  }, [isAuthenticated, user.id, user.telegram_id, lang, showLiveNotification]);
+
+  // Authoritative Server Sync Polling (receives Admin & Supabase updates regardless of RLS)
+  useEffect(() => {
+    if (!isAuthenticated || user.id === "guest") {
+      syncBaselineReadyRef.current = false;
+      prevProfileSnapshotRef.current = null;
+      prevTxStatusMapRef.current.clear();
+      prevProofStatusMapRef.current.clear();
+      return;
+    }
+
+    void syncPlayerData();
+    const interval = setInterval(() => {
+      void syncPlayerData();
+    }, 4000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void syncPlayerData();
+      }
+    };
+    window.addEventListener("focus", handleVisibility);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", handleVisibility);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [isAuthenticated, user.id, syncPlayerData]);
+
+  // Optional Supabase Realtime listener (triggers instant sync if anon Realtime is enabled)
   useEffect(() => {
     if (isAuthenticated && user.id !== "guest" && supabase) {
       const client = supabase;
@@ -107,30 +377,13 @@ const PlayerApp: React.FC = () => {
         .on(
           "postgres_changes",
           {
-            event: "UPDATE",
+            event: "*",
             schema: "public",
             table: "profiles",
             filter: `telegram_id=eq.${user.telegram_id || user.id}`,
           },
-          (payload) => {
-            const data = payload.new as SupabaseProfile;
-            setUser((prev) => {
-              const newBalance = data.balance ?? prev.balance;
-              return {
-                ...prev,
-                username: data.username ?? prev.username,
-                balance: newBalance,
-                bonus_balance: data.bonus_balance ?? prev.bonus_balance,
-                games_played: data.games_played ?? prev.games_played,
-                has_deposited: data.has_deposited ?? prev.has_deposited,
-                games_won: data.games_won ?? prev.games_won,
-                mobile: data.phone ?? prev.mobile,
-                referrals: data.referrals_count ?? prev.referrals,
-                referrer_id: data.referrer_id ?? prev.referrer_id,
-                games_won_after_deposit:
-                  data.games_won_after_deposit ?? prev.games_won_after_deposit,
-              };
-            });
+          () => {
+            void syncPlayerData();
           },
         )
         .subscribe();
@@ -139,7 +392,7 @@ const PlayerApp: React.FC = () => {
         client.removeChannel(channel);
       };
     }
-  }, [isAuthenticated, user.id, user.telegram_id]);
+  }, [isAuthenticated, user.id, user.telegram_id, syncPlayerData]);
 
   const [viewStack, setViewStack] = useState<View[]>(["home"]);
   const [isSidebarOpen, setSidebarOpen] = useState(false);
@@ -172,6 +425,7 @@ const PlayerApp: React.FC = () => {
     localStorage.setItem(LOCAL_STORAGE_KEYS.SOUND, soundEnabled.toString());
     localStorage.setItem(LOCAL_STORAGE_KEYS.LANG, lang);
     document.documentElement.lang = lang;
+    document.title = createTranslator(lang)("brandFullName");
     soundEngine.setEnabled(soundEnabled);
   }, [user, isAuthenticated, soundEnabled, lang]);
 
@@ -285,27 +539,79 @@ const PlayerApp: React.FC = () => {
     setLang(next);
   };
 
+  const handleManualRefresh = useCallback(async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    notifFiredInSyncRef.current = false;
+    try {
+      const params = new URLSearchParams();
+      if (joinedMatch?.roundNumber) {
+        params.set("joinedRound", String(joinedMatch.roundNumber));
+      }
+      const effectiveUserId = user.telegram_id || user.id;
+      if (effectiveUserId) {
+        params.set("userId", String(effectiveUserId));
+      }
+
+      const [, gameRes] = await Promise.all([
+        syncPlayerData(),
+        fetch(`/api/game/state?${params.toString()}`).catch(() => null),
+      ]);
+
+      if (gameRes && gameRes.ok) {
+        const gData = await gameRes.json().catch(() => null);
+        if (gData) {
+          setGameState((prev) => ({
+            ...prev,
+            roundNumber: gData.roundNumber ?? prev.roundNumber,
+            status: gData.status || prev.status,
+            countdown_end: gData.countdown_end || prev.countdown_end,
+            secondsRemaining:
+              typeof gData.secondsRemaining === "number"
+                ? gData.secondsRemaining
+                : prev.secondsRemaining,
+            players: gData.players ?? prev.players,
+            totalCardsStaked: gData.totalCardsStaked ?? prev.totalCardsStaked,
+            activeRound: gData.activeRound || prev.activeRound,
+          }));
+        }
+      }
+
+      if (!notifFiredInSyncRef.current) {
+        showLiveNotification("success", createTranslator(lang)("refreshedSuccess"));
+      }
+    } finally {
+      setIsRefreshing(false);
+      setPullDistance(0);
+    }
+  }, [
+    isRefreshing,
+    joinedMatch?.roundNumber,
+    user.telegram_id,
+    user.id,
+    syncPlayerData,
+    lang,
+    showLiveNotification,
+  ]);
+
   if (isLoading) {
     return (
       <div className="flex flex-col items-center justify-center h-screen w-full bg-hb-bg overflow-hidden relative">
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-green-900/10 via-transparent to-transparent opacity-50"></div>
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-sky-500/10 via-transparent to-transparent opacity-60"></div>
 
         <div className="relative z-10 flex flex-col items-center">
-          <div className="w-32 h-32 bg-orange-600/20 rounded-[2.5rem] p-4 shadow-2xl border border-orange-500/30 animate-bounce-slow flex items-center justify-center relative group">
-            <div className="absolute inset-0 bg-orange-500/10 rounded-[2.5rem] blur-xl group-hover:blur-2xl transition-all"></div>
-            <div className="flex font-black text-6xl italic tracking-tighter">
-              <span className="text-green-500">E</span>
-              <span className="text-yellow-400">L</span>
-              <span className="text-red-500">B</span>
-            </div>
+          <div className="w-32 h-32 bg-sky-500/10 rounded-[2.5rem] p-4 shadow-2xl border border-sky-400/25 animate-bounce-slow flex items-center justify-center relative group">
+            <div className="absolute inset-0 bg-sky-400/10 rounded-[2.5rem] blur-xl group-hover:blur-2xl transition-all"></div>
+            <img
+              src="/assets/ethiolottory-logo.png"
+              alt={t("brandFullName")}
+              className="w-full h-full object-contain relative z-10 drop-shadow-[0_8px_20px_rgba(56,189,248,0.3)]"
+            />
           </div>
           <div className="mt-8 flex flex-col items-center gap-3">
-            <h1 className="font-black italic tracking-tighter uppercase animate-pulse flex flex-col items-center leading-none">
-              <div className="text-2xl">
-                <span className="text-green-500">ETHIO</span>
-                <span className="text-yellow-400">LOTTORY</span>
-              </div>
-              <span className="text-red-500 text-3xl">BINGO</span>
+            <h1 className="font-black italic tracking-tighter uppercase animate-pulse flex flex-col items-center leading-tight drop-shadow-[0_2px_12px_rgba(56,189,248,0.4)]">
+              <span className="text-2xl text-sky-400">{t("brandPrimary")}</span>
+              <span className="text-sky-300 text-3xl">{t("brandSecondary")}</span>
             </h1>
             <div className="flex gap-1.5 item-center">
               <div
@@ -340,14 +646,17 @@ const PlayerApp: React.FC = () => {
           onLogin={(data) => {
             setIsAuthenticated(true);
             setUser((prev) => {
-              const phone =
+              const rawPhone =
                 data?.phone ||
                 (data && "phoneNumber" in data
                   ? (data as Record<string, string>).phoneNumber
-                  : null) ||
-                prev.mobile;
+                  : "") ||
+                "";
+              const cleanPhone = rawPhone && rawPhone !== "N/A" ? rawPhone : "";
               const mobile9Digit =
-                phone && phone.includes("+251") ? phone.replace("+251", "") : phone;
+                cleanPhone && cleanPhone.includes("+251")
+                  ? cleanPhone.replace("+251", "")
+                  : cleanPhone;
 
               const referralId = getUserReferralId({
                 referral_id: data?.referral_id,
@@ -362,8 +671,9 @@ const PlayerApp: React.FC = () => {
                 referral_id: referralId,
                 referrer_id: data?.referrer_id,
                 username: data?.username || "BingoUser",
-                mobile: phone,
-                phone: data?.phone || phone,
+                mobile: cleanPhone,
+                phone: cleanPhone,
+                email: data?.email || undefined,
                 balance: data?.balance ?? 25,
                 bonus_balance: data?.bonus_balance ?? 0,
                 games_played: data?.games_played ?? 0,
@@ -372,6 +682,10 @@ const PlayerApp: React.FC = () => {
                 referrals: data?.referrals_count ?? prev.referrals ?? 0,
                 photo: data?.profile_picture_url || prev.photo,
                 games_won_after_deposit: data?.games_won_after_deposit ?? 0,
+                phone_verified: Boolean(data?.phone_verified),
+                account_status:
+                  (data as { account_status?: "active" | "suspended" | "flagged" })
+                    ?.account_status || "active",
                 isAdmin: data?.is_admin || false,
               };
             });
@@ -492,20 +806,21 @@ const PlayerApp: React.FC = () => {
             </div>
 
             <div className="flex flex-col items-center gap-1 flex-1 min-w-0">
-              <div className="flex items-center gap-2">
-                <div className="w-9 h-9 bg-hb-surface border border-hb-border rounded-xl flex items-center justify-center shadow-lg shrink-0">
-                  <div className="flex font-black text-xs italic tracking-tighter">
-                    <span className="text-green-500">E</span>
-                    <span className="text-yellow-400">L</span>
-                    <span className="text-red-500">B</span>
-                  </div>
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-9 h-9 bg-sky-500/10 border border-sky-400/25 rounded-xl p-1 flex items-center justify-center shadow-lg shrink-0">
+                  <img
+                    src="/assets/ethiolottory-logo.png"
+                    alt={t("brandFullName")}
+                    className="w-full h-full object-contain drop-shadow-[0_2px_8px_rgba(56,189,248,0.28)]"
+                  />
                 </div>
-                <div className="flex flex-col items-center leading-none font-black italic tracking-tighter uppercase">
-                  <div className="text-base">
-                    <span className="text-green-500">ETHIO</span>
-                    <span className="text-yellow-400">LOTTORY</span>
-                  </div>
-                  <span className="text-red-500 text-lg">BINGO</span>
+                <div className="flex flex-col items-center leading-tight font-black italic tracking-tighter uppercase min-w-0 drop-shadow-[0_2px_8px_rgba(56,189,248,0.3)]">
+                  <span className="text-[13px] sm:text-[15px] text-sky-400 truncate max-w-[155px]">
+                    {t("brandPrimary")}
+                  </span>
+                  <span className="text-sky-300 text-sm sm:text-base leading-none">
+                    {t("brandSecondary")}
+                  </span>
                 </div>
               </div>
               <div className="bg-hb-gold text-hb-blueblack px-3 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-tighter shadow-sm truncate max-w-full">
@@ -513,18 +828,75 @@ const PlayerApp: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex flex-col items-end shrink-0 min-w-[78px]">
+            <div className="flex flex-col items-end shrink-0 min-w-[82px]">
               <span className="text-[9px] text-hb-muted uppercase font-bold tracking-wider mb-1">
                 {t("balanceLabel")}
               </span>
-              <div className="flex items-center gap-1 bg-hb-surface px-3 py-1 rounded-xl border border-hb-border">
-                <span className="font-bold text-hb-gold text-[13px] drop-shadow-sm tabular-nums">
-                  {user.balance.toLocaleString()}
-                </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleManualRefresh()}
+                  disabled={isRefreshing}
+                  aria-label={t("refreshBtn")}
+                  title={t("refreshBtn")}
+                  className="w-7 h-7 rounded-xl bg-hb-surface border border-hb-border hover:border-sky-400/60 text-sky-400 flex items-center justify-center active:scale-90 transition-all disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                </button>
+                <div className="flex items-center gap-1 bg-hb-surface px-2.5 py-1 rounded-xl border border-hb-border">
+                  <span className="font-bold text-hb-gold text-[13px] drop-shadow-sm tabular-nums">
+                    {user.balance.toLocaleString()}
+                  </span>
+                </div>
               </div>
             </div>
           </header>
         </div>
+
+        {/* Live Admin & Supabase Sync Notification Toast */}
+        {liveNotif && (
+          <div className="max-w-md mx-auto px-4 pb-2">
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold flex items-center justify-between gap-2 shadow-lg animate-in fade-in slide-in-from-top-2 ${
+                liveNotif.type === "success"
+                  ? "bg-emerald-950/90 border-emerald-500/40 text-emerald-300"
+                  : liveNotif.type === "warning"
+                    ? "bg-amber-950/90 border-amber-500/40 text-amber-300"
+                    : "bg-red-950/90 border-red-500/40 text-red-300"
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <i
+                  className={`fas ${
+                    liveNotif.type === "success"
+                      ? "fa-circle-check text-emerald-400"
+                      : liveNotif.type === "warning"
+                        ? "fa-triangle-exclamation text-amber-400"
+                        : "fa-circle-xmark text-red-400"
+                  } shrink-0`}
+                ></i>
+                <span className="truncate">{liveNotif.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLiveNotif(null)}
+                className="opacity-70 hover:opacity-100 shrink-0 px-1"
+              >
+                <i className="fas fa-times"></i>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Flagged Account Notice */}
+        {user.account_status === "flagged" && (
+          <div className="max-w-md mx-auto px-4 pb-2">
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2 text-[11px] font-bold text-amber-300 flex items-center gap-2">
+              <i className="fas fa-triangle-exclamation shrink-0"></i>
+              <span>{t("accountFlaggedNotice")}</span>
+            </div>
+          </div>
+        )}
 
         {/* Persistent Active Match Banner */}
         {isGameActive && currentView !== "game" && (
@@ -548,35 +920,133 @@ const PlayerApp: React.FC = () => {
         )}
       </div>
 
-      {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto pb-28 w-full bg-transparent">
+      {/* Main Content Area (with Pull-to-Refresh support) */}
+      <main
+        ref={mainScrollRef}
+        onTouchStart={(e) => {
+          if (mainScrollRef.current && mainScrollRef.current.scrollTop <= 0 && !isRefreshing) {
+            touchStartYRef.current = e.touches[0].clientY;
+          } else {
+            touchStartYRef.current = null;
+          }
+        }}
+        onTouchMove={(e) => {
+          if (touchStartYRef.current === null || isRefreshing) return;
+          const delta = e.touches[0].clientY - touchStartYRef.current;
+          if (delta > 0 && (!mainScrollRef.current || mainScrollRef.current.scrollTop <= 0)) {
+            setPullDistance(Math.min(84, delta * 0.55));
+          } else if (delta < 0) {
+            setPullDistance(0);
+          }
+        }}
+        onTouchEnd={() => {
+          if (pullDistance >= 52 && !isRefreshing) {
+            void handleManualRefresh();
+          } else {
+            setPullDistance(0);
+          }
+          touchStartYRef.current = null;
+        }}
+        className="flex-1 overflow-y-auto pb-28 w-full bg-transparent"
+      >
+        {(pullDistance > 8 || isRefreshing) && (
+          <div
+            className="max-w-md mx-auto flex items-center justify-center gap-2 text-[11px] font-bold text-sky-400 transition-all overflow-hidden"
+            style={{ height: isRefreshing ? 36 : Math.round(pullDistance * 0.55) }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+            <span>
+              {isRefreshing
+                ? t("refreshingText")
+                : pullDistance >= 52
+                  ? t("releaseToRefreshText")
+                  : t("pullToRefreshText")}
+            </span>
+          </div>
+        )}
         <div className="max-w-md mx-auto min-h-full">
-          {currentView === "home" && (
-            <HomeView
-              onQuickPlay={() => navigateTo("betting-list")}
-              onOpenAssistant={() => setIsAssistantOpen(true)}
-              lang={lang}
-              gameState={gameState}
-              joinedMatch={joinedMatch}
-            />
-          )}
-          {currentView === "wallet" && (
-            <WalletView user={user} setUser={setUser} lang={lang} />
-          )}
-          {currentView === "leaderboard" && (
-            <LeaderboardView lang={lang} onPlay={() => navigateTo("betting-list")} />
-          )}
-          {currentView === "history" && <HistoryView user={user} lang={lang} />}
-          {currentView === "profile" && (
-            <ProfileView user={user} setUser={setUser} lang={lang} />
-          )}
-          {currentView === "how-to-play" && <HowToPlayView lang={lang} />}
-          {currentView === "all-cards" && (
-            <AllCardsView lang={lang} onQuickPlay={handleQuickPlayFromGallery} />
-          )}
-          {currentView === "payment-proof" && (
-            <PaymentProofView user={user} lang={lang} />
-          )}
+          {user.account_status === "suspended" ? (
+            <div className="p-6 mt-8">
+              <div className="bg-red-950/60 border border-red-500/40 rounded-3xl p-7 text-center space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-red-500/15 border border-red-500/30 flex items-center justify-center text-red-400 text-2xl">
+                  <i className="fas fa-ban"></i>
+                </div>
+                <h2 className="text-lg font-black text-white uppercase">
+                  {t("suspendedBadge")}
+                </h2>
+                <p className="text-xs font-semibold text-red-200 leading-relaxed">
+                  {t("accountSuspendedNotice")}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAuthenticated(false);
+                    setSyncedTransactions([]);
+                    setSyncedPaymentProofs([]);
+                    setUser({
+                      id: "guest",
+                      telegram_id: 0,
+                      username: "Guest_Player",
+                      mobile: "",
+                      phone: "",
+                      email: undefined,
+                      balance: 25,
+                      bonus_balance: 0,
+                      games_played: 0,
+                      games_won: 0,
+                      games_won_after_deposit: 0,
+                      has_deposited: false,
+                      referrals: 0,
+                      phone_verified: false,
+                      account_status: "active",
+                      photo: "https://api.dicebear.com/7.x/avataaars/svg?seed=Guest",
+                    });
+                  }}
+                  className="w-full py-3 rounded-xl bg-white text-slate-900 font-black text-xs uppercase tracking-wider"
+                >
+                  {t("logoutGame")}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {currentView === "home" && (
+                <HomeView
+                  onQuickPlay={() => navigateTo("betting-list")}
+                  onOpenAssistant={() => setIsAssistantOpen(true)}
+                  lang={lang}
+                  gameState={gameState}
+                  joinedMatch={joinedMatch}
+                />
+              )}
+              {currentView === "wallet" && (
+                <WalletView
+                  user={user}
+                  setUser={setUser}
+                  lang={lang}
+                  syncedTransactions={syncedTransactions}
+                  onSyncNow={syncPlayerData}
+                />
+              )}
+              {currentView === "leaderboard" && (
+                <LeaderboardView lang={lang} onPlay={() => navigateTo("betting-list")} />
+              )}
+              {currentView === "history" && <HistoryView user={user} lang={lang} />}
+              {currentView === "profile" && (
+                <ProfileView user={user} setUser={setUser} lang={lang} />
+              )}
+              {currentView === "how-to-play" && <HowToPlayView lang={lang} />}
+              {currentView === "all-cards" && (
+                <AllCardsView lang={lang} onQuickPlay={handleQuickPlayFromGallery} />
+              )}
+              {currentView === "payment-proof" && (
+                <PaymentProofView
+                  user={user}
+                  lang={lang}
+                  syncedProofs={syncedPaymentProofs}
+                  onSyncNow={syncPlayerData}
+                />
+              )}
           {currentView === "betting-list" && (
             <BettingListView
               mode={gameMode}
@@ -652,6 +1122,8 @@ const PlayerApp: React.FC = () => {
                 }
               }}
             />
+          )}
+            </>
           )}
         </div>
       </main>
@@ -738,11 +1210,15 @@ const PlayerApp: React.FC = () => {
           }}
           onLogout={() => {
             setIsAuthenticated(false);
+            setSyncedTransactions([]);
+            setSyncedPaymentProofs([]);
             setUser({
               id: "guest",
               telegram_id: 0,
               username: "Guest_Player",
-              mobile: "N/A",
+              mobile: "",
+              phone: "",
+              email: undefined,
               balance: 25,
               bonus_balance: 0,
               games_played: 0,
@@ -750,6 +1226,8 @@ const PlayerApp: React.FC = () => {
               games_won_after_deposit: 0,
               has_deposited: false,
               referrals: 0,
+              phone_verified: false,
+              account_status: "active",
               photo: "https://api.dicebear.com/7.x/avataaars/svg?seed=Guest",
             });
             setSidebarOpen(false);

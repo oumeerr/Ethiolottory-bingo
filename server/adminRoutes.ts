@@ -270,11 +270,33 @@ const safeStringCompare = (a: string, b: string): boolean => {
   return crypto.timingSafeEqual(bufA, bufB);
 };
 
+const hashAdminPassword = (password: string): string => {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+};
+
+const verifyAdminPassword = (storedHash: string | null | undefined, supplied: string): boolean => {
+  if (!storedHash || !supplied) return false;
+  if (!storedHash.startsWith("scrypt$")) return false;
+  const parts = storedHash.split("$");
+  if (parts.length !== 3) return false;
+  const [, salt, hex] = parts;
+  try {
+    const derived = crypto.scryptSync(supplied, salt, 64);
+    const expected = Buffer.from(hex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+};
+
 interface LocalAdminAccount {
   id: string;
   email: string;
   full_name: string;
-  password: string;
+  passwordHash: string;
   role: AdminRole;
   permissions: AdminPermission[];
   is_active: boolean;
@@ -290,7 +312,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       id: "admin-local-1",
       email: (process.env.ADMIN_BOOTSTRAP_EMAIL || "admin@ethiolottorybingo.com").toLowerCase(),
       full_name: "Platform Super Admin",
-      password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Admin@Ethio2026!",
+      passwordHash: "",
       role: "super_admin",
       permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
       is_active: true,
@@ -301,7 +323,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       id: "admin-local-2",
       email: "finance@ethiolottorybingo.com",
       full_name: "Finance Reconciliation Lead",
-      password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Finance@Ethio2026!",
+      passwordHash: "",
       role: "finance_ops",
       permissions: ADMIN_ROLE_PERMISSIONS.finance_ops,
       is_active: true,
@@ -388,6 +410,22 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         });
       }
 
+      // Origin verification for cookie-authenticated state-changing requests
+      if (!bearerToken && cookies[ADMIN_COOKIE_NAME] && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
+        const expectedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+        const originHeader = String(req.headers.origin || "");
+        if (originHeader && expectedHost) {
+          try {
+            const originHost = new URL(originHeader).host;
+            if (originHost !== expectedHost) {
+              return res.status(403).json({ error: "Cross-origin request rejected." });
+            }
+          } catch {
+            return res.status(403).json({ error: "Invalid request origin." });
+          }
+        }
+      }
+
       // Live DB re-verification for active admin status when Supabase is active
       if (ctx.supabase && sessionUser.authMode === "supabase") {
         const { data: adminRow } = await ctx.supabase
@@ -426,24 +464,257 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       return next();
     };
 
-  const setAdminCookie = (res: Response, token: string) => {
-    const isProd = process.env.NODE_ENV === "production";
+  const isHttpsRequest = (req: Request): boolean => {
+    const proto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+    return req.secure || proto.includes("https");
+  };
+
+  const setAdminCookie = (req: Request, res: Response, token: string) => {
+    if (isHttpsRequest(req)) {
+      const encoded = encodeURIComponent(token);
+      res.setHeader(
+        "Set-Cookie",
+        `${ADMIN_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`,
+      );
+      return;
+    }
     res.cookie(ADMIN_COOKIE_NAME, token, {
       httpOnly: true,
       sameSite: "lax",
-      secure: isProd,
+      secure: false,
       path: "/",
       maxAge: SESSION_TTL_SECONDS * 1000,
     });
   };
 
+  const getAdminSetupState = async (): Promise<{ needsSetup: boolean; reason?: string }> => {
+    const bootstrapPassword = (process.env.ADMIN_BOOTSTRAP_PASSWORD || "").trim();
+
+    if (ctx.supabase) {
+      const { data: rows, error } = await ctx.supabase
+        .from("admin_users")
+        .select("id, auth_user_id, is_active")
+        .eq("is_active", true);
+
+      if (error || !rows) {
+        return { needsSetup: false, reason: error?.message || "query_failed" };
+      }
+      if (rows.length === 0) {
+        return { needsSetup: true, reason: "no_active_admins" };
+      }
+      const anyClaimed = rows.some((r) => Boolean(r.auth_user_id));
+      return { needsSetup: !anyClaimed, reason: anyClaimed ? "claimed" : "unclaimed_admin" };
+    }
+
+    if (bootstrapPassword.length >= 6) {
+      return { needsSetup: false };
+    }
+
+    const anyClaimedLocal = localAdmins.some((a) => Boolean(a.passwordHash));
+    return { needsSetup: !anyClaimedLocal };
+  };
+
   // Public capability check for the Admin Login screen (no secrets exposed)
-  app.get("/api/admin/auth/status", (_req: Request, res: Response) => {
+  app.get("/api/admin/auth/status", async (_req: Request, res: Response) => {
+    const setupState = await getAdminSetupState().catch(() => ({ needsSetup: false }));
     return res.status(200).json({
       dataMode,
       supabaseConfigured: ctx.isSupabaseReady,
       vonageConfigured: getVonageConfig().configured,
+      needsSetup: setupState.needsSetup,
     });
+  });
+
+  // One-Time First-Run Super Admin Setup / Claim (locks permanently once claimed or env secret is set)
+  app.post("/api/admin/auth/claim", authRateLimiter, async (req: Request, res: Response) => {
+    const schema = z.object({
+      email: z.string().email(),
+      password: z.string().min(6).max(200),
+      fullName: z.string().min(2).max(100).optional(),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Enter a valid email and a password (6+ characters)." });
+    }
+
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const password = parsed.data.password;
+
+    try {
+      const setupState = await getAdminSetupState();
+      if (!setupState.needsSetup) {
+        return res.status(409).json({
+          error: "Administrator setup is already complete. Please sign in with your password.",
+        });
+      }
+
+      if (ctx.supabase) {
+        const { data: allAdmins, error: listErr } = await ctx.supabase
+          .from("admin_users")
+          .select("id, auth_user_id, email, full_name, role, permissions, is_active");
+
+        if (listErr) {
+          return res.status(500).json({ error: "Could not inspect admin_users table." });
+        }
+
+        const existingRows = allAdmins || [];
+        if (existingRows.some((r) => Boolean(r.auth_user_id))) {
+          return res.status(409).json({
+            error: "Administrator account is already claimed. Please sign in normally.",
+          });
+        }
+
+        let targetAdmin = existingRows.find(
+          (r) => String(r.email || "").toLowerCase() === normalizedEmail,
+        );
+
+        if (existingRows.length > 0) {
+          if (!targetAdmin || !targetAdmin.is_active || targetAdmin.role !== "super_admin") {
+            return res.status(403).json({
+              error: "This email is not listed as an active Super Admin in admin_users.",
+            });
+          }
+        } else {
+          const { data: inserted, error: insertErr } = await ctx.supabase
+            .from("admin_users")
+            .insert([
+              {
+                email: normalizedEmail,
+                full_name: parsed.data.fullName?.trim() || "Platform Owner",
+                role: "super_admin",
+                permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+                is_active: true,
+                created_by: "first_run_claim",
+              },
+            ])
+            .select("id, auth_user_id, email, full_name, role, permissions, is_active")
+            .single();
+          if (insertErr || !inserted) {
+            return res.status(500).json({ error: "Failed to initialize super admin record." });
+          }
+          targetAdmin = inserted;
+        }
+
+        const { data: usersPage, error: usersErr } = await ctx.supabase.auth.admin.listUsers({
+          page: 1,
+          perPage: 200,
+        });
+        if (usersErr) {
+          return res.status(500).json({ error: "Failed to check Supabase Auth users." });
+        }
+
+        const existingAuthUser = (usersPage?.users || []).find(
+          (u) => (u.email || "").toLowerCase() === normalizedEmail,
+        );
+
+        let authUserId = "";
+        if (!existingAuthUser) {
+          const { data: created, error: createErr } = await ctx.supabase.auth.admin.createUser({
+            email: normalizedEmail,
+            password,
+            email_confirm: true,
+            user_metadata: {
+              full_name: targetAdmin.full_name || "Platform Owner",
+            },
+          });
+          if (createErr || !created?.user) {
+            return res.status(500).json({
+              error: createErr?.message || "Failed to create Supabase Auth admin account.",
+            });
+          }
+          authUserId = created.user.id;
+        } else {
+          const { data: updated, error: updErr } = await ctx.supabase.auth.admin.updateUserById(
+            existingAuthUser.id,
+            {
+              password,
+              email_confirm: true,
+            },
+          );
+          if (updErr || !updated?.user) {
+            return res.status(500).json({
+              error: updErr?.message || "Failed to link existing Supabase Auth admin account.",
+            });
+          }
+          authUserId = updated.user.id;
+        }
+
+        await ctx.supabase
+          .from("admin_users")
+          .update({
+            auth_user_id: authUserId,
+            last_login_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", targetAdmin.id);
+
+        const role = targetAdmin.role as AdminRole;
+        const permissions =
+          Array.isArray(targetAdmin.permissions) && targetAdmin.permissions.length > 0
+            ? (targetAdmin.permissions as AdminPermission[])
+            : ADMIN_ROLE_PERMISSIONS[role];
+
+        const sessionUser: AdminSessionUser = {
+          id: String(targetAdmin.id),
+          email: targetAdmin.email,
+          fullName: targetAdmin.full_name,
+          role,
+          permissions,
+          authMode: "supabase",
+          expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+        };
+
+        const token = signAdminToken(sessionUser);
+        setAdminCookie(req, res, token);
+        await recordAuditLog(req, sessionUser, "admin.claim", "admin_users", sessionUser.id, {
+          authMode: "supabase",
+        });
+
+        return res.status(200).json({ admin: sessionUser, token, dataMode });
+      }
+
+      // Local Demo fallback claim (scrypt hashed in memory)
+      let localTarget = localAdmins.find((a) => a.email.toLowerCase() === normalizedEmail);
+      if (!localTarget) {
+        localTarget = {
+          id: `admin-local-${Date.now()}`,
+          email: normalizedEmail,
+          full_name: parsed.data.fullName?.trim() || "Platform Super Admin",
+          passwordHash: hashAdminPassword(password),
+          role: "super_admin",
+          permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+          is_active: true,
+          last_login_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        };
+        localAdmins.unshift(localTarget);
+      } else {
+        localTarget.passwordHash = hashAdminPassword(password);
+        localTarget.last_login_at = new Date().toISOString();
+      }
+
+      const sessionUser: AdminSessionUser = {
+        id: localTarget.id,
+        email: localTarget.email,
+        fullName: localTarget.full_name,
+        role: localTarget.role,
+        permissions: localTarget.permissions,
+        authMode: "local_demo",
+        expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString(),
+      };
+
+      const token = signAdminToken(sessionUser);
+      setAdminCookie(req, res, token);
+      await recordAuditLog(req, sessionUser, "admin.claim", "admin_users", sessionUser.id, {
+        authMode: "local_demo",
+      });
+
+      return res.status(200).json({ admin: sessionUser, token, dataMode });
+    } catch (err) {
+      console.error("Admin claim error:", err);
+      return res.status(500).json({ error: "Failed to complete admin setup." });
+    }
   });
 
   // Server-Verified Admin Login
@@ -461,6 +732,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
     const { email, password, supabaseAccessToken } = parsed.data;
     const normalizedEmail = (email || "").trim().toLowerCase();
+    const bootstrapEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || "").trim().toLowerCase();
+    const bootstrapPassword = (process.env.ADMIN_BOOTSTRAP_PASSWORD || "").trim();
 
     try {
       if (ctx.supabase) {
@@ -476,6 +749,14 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           }
           verifiedEmail = userRes.user.email.toLowerCase();
           authUserId = userRes.user.id;
+        } else if (
+          bootstrapPassword.length >= 6 &&
+          bootstrapEmail &&
+          normalizedEmail === bootstrapEmail &&
+          password &&
+          safeStringCompare(password, bootstrapPassword)
+        ) {
+          verifiedEmail = bootstrapEmail;
         } else if (normalizedEmail && password) {
           if (!ctx.supabaseUrl || !ctx.supabaseAnonKey) {
             return res.status(503).json({
@@ -492,6 +773,18 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             });
 
           if (signInErr || !signInData.user?.email) {
+            const setupState = await getAdminSetupState().catch(() => ({ needsSetup: false }));
+            if (setupState.needsSetup) {
+              return res.status(401).json({
+                error: "Admin password is not set up yet. Complete the First-Run Admin Setup below.",
+                needsSetup: true,
+              });
+            }
+            if (signInErr && /email not confirmed/i.test(signInErr.message)) {
+              return res.status(401).json({
+                error: "Admin email is not confirmed in Supabase Auth yet.",
+              });
+            }
             return res.status(401).json({ error: "Invalid administrator email or password." });
           }
           verifiedEmail = signInData.user.email.toLowerCase();
@@ -544,7 +837,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         };
 
         const token = signAdminToken(sessionUser);
-        setAdminCookie(res, token);
+        setAdminCookie(req, res, token);
         await recordAuditLog(req, sessionUser, "admin.login", "admin_users", sessionUser.id, {
           authMode: "supabase",
         });
@@ -560,7 +853,23 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       const matchedLocal = localAdmins.find(
         (a) => a.email.toLowerCase() === normalizedEmail && a.is_active,
       );
-      if (!matchedLocal || !safeStringCompare(matchedLocal.password, password)) {
+
+      const matchesBootstrapEnv =
+        bootstrapPassword.length >= 6 &&
+        safeStringCompare(password, bootstrapPassword) &&
+        Boolean(matchedLocal);
+      const matchesClaimedHash =
+        Boolean(matchedLocal?.passwordHash) &&
+        verifyAdminPassword(matchedLocal?.passwordHash, password);
+
+      if (!matchedLocal || (!matchesBootstrapEnv && !matchesClaimedHash)) {
+        const setupState = await getAdminSetupState().catch(() => ({ needsSetup: false }));
+        if (setupState.needsSetup) {
+          return res.status(401).json({
+            error: "Admin password is not set up yet. Complete the First-Run Admin Setup below.",
+            needsSetup: true,
+          });
+        }
         return res.status(401).json({ error: "Invalid administrator email or password." });
       }
 
@@ -576,7 +885,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       };
 
       const token = signAdminToken(sessionUser);
-      setAdminCookie(res, token);
+      setAdminCookie(req, res, token);
       await recordAuditLog(req, sessionUser, "admin.login", "admin_users", sessionUser.id, {
         authMode: "local_demo",
       });
@@ -589,7 +898,14 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   });
 
   app.post("/api/admin/auth/logout", (req: AdminRequest, res: Response) => {
-    res.clearCookie(ADMIN_COOKIE_NAME, { path: "/" });
+    if (isHttpsRequest(req)) {
+      res.setHeader(
+        "Set-Cookie",
+        `${ADMIN_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`,
+      );
+    } else {
+      res.clearCookie(ADMIN_COOKIE_NAME, { path: "/" });
+    }
     return res.status(200).json({ success: true });
   });
 
@@ -1101,6 +1417,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       const schema = z.object({
         account_status: z.enum(["active", "suspended", "flagged"]).optional(),
         phone_verified: z.boolean().optional(),
+        balance_adjustment: z.number().min(-100000).max(100000).optional(),
+        bonus_adjustment: z.number().min(-100000).max(100000).optional(),
+        mark_deposited: z.boolean().optional(),
+        adjustment_note: z.string().max(300).optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -1113,26 +1433,97 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       }
 
       try {
-        const updates: Record<string, unknown> = {
-          updated_at: new Date().toISOString(),
-        };
-        if (parsed.data.account_status !== undefined) {
-          updates.account_status = parsed.data.account_status;
-        }
-        if (parsed.data.phone_verified !== undefined) {
-          updates.phone_verified = parsed.data.phone_verified;
-        }
+        const nowIso = new Date().toISOString();
+        const balDelta = Number(parsed.data.balance_adjustment || 0);
+        const bonusDelta = Number(parsed.data.bonus_adjustment || 0);
+        const adjNote = parsed.data.adjustment_note?.trim() || "Admin account adjustment";
 
         if (ctx.supabase) {
-          const { data, error } = await ctx.supabase
+          const { data: existing, error: fetchErr } = await ctx.supabase
+            .from("profiles")
+            .select("telegram_id, username, phone, balance, bonus_balance, has_deposited, account_status, phone_verified")
+            .eq("telegram_id", telegramId)
+            .maybeSingle();
+
+          if (fetchErr) throw fetchErr;
+          if (!existing) return res.status(404).json({ error: "User not found." });
+
+          const updates: Record<string, unknown> = { updated_at: nowIso };
+          if (parsed.data.account_status !== undefined) {
+            updates.account_status = parsed.data.account_status;
+          }
+          if (parsed.data.phone_verified !== undefined) {
+            updates.phone_verified = parsed.data.phone_verified;
+          }
+          if (parsed.data.mark_deposited !== undefined) {
+            updates.has_deposited = parsed.data.mark_deposited;
+          }
+
+          let nextBalance = Number(existing.balance || 0);
+          let nextBonus = Number(existing.bonus_balance || 0);
+          if (balDelta !== 0) {
+            nextBalance = Math.max(0, Number((nextBalance + balDelta).toFixed(2)));
+            updates.balance = nextBalance;
+            if (balDelta > 0 && parsed.data.mark_deposited) {
+              updates.has_deposited = true;
+            }
+          }
+          if (bonusDelta !== 0) {
+            nextBonus = Math.max(0, Number((nextBonus + bonusDelta).toFixed(2)));
+            updates.bonus_balance = nextBonus;
+          }
+
+          const { data: updatedRow, error } = await ctx.supabase
             .from("profiles")
             .update(updates)
             .eq("telegram_id", telegramId)
-            .select("telegram_id, username, account_status, phone_verified")
+            .select("telegram_id, username, balance, bonus_balance, has_deposited, account_status, phone_verified")
             .maybeSingle();
 
           if (error) throw error;
-          if (!data) return res.status(404).json({ error: "User not found." });
+          if (!updatedRow) return res.status(404).json({ error: "User not found." });
+
+          if (balDelta !== 0) {
+            await ctx.supabase.from("transactions").insert([
+              {
+                user_id: telegramId,
+                phone: existing.phone || null,
+                amount: Math.abs(balDelta),
+                type: balDelta > 0 ? "deposit" : "withdrawal",
+                status: "completed",
+                payment_provider: "Admin Adjustment",
+                reconciled_by: req.adminUser!.email,
+                reconciled_at: nowIso,
+                reconciliation_note: adjNote,
+                metadata: {
+                  reason: adjNote,
+                  adminAdjusted: true,
+                  delta: balDelta,
+                },
+              },
+            ]);
+          }
+
+          if (bonusDelta !== 0) {
+            await ctx.supabase.from("transactions").insert([
+              {
+                user_id: telegramId,
+                phone: existing.phone || null,
+                amount: Math.abs(bonusDelta),
+                type: "referral_bonus",
+                status: "completed",
+                payment_provider: "Admin Bonus",
+                reconciled_by: req.adminUser!.email,
+                reconciled_at: nowIso,
+                reconciliation_note: adjNote,
+                metadata: {
+                  reason: adjNote,
+                  adminAdjusted: true,
+                  delta: bonusDelta,
+                },
+              },
+            ]);
+          }
         } else {
           const prof = ctx.localProfiles.find((p) => p.telegram_id === telegramId);
           if (!prof) return res.status(404).json({ error: "User not found." });
@@ -1141,6 +1532,44 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           }
           if (parsed.data.phone_verified !== undefined) {
             prof.phone_verified = parsed.data.phone_verified;
+          }
+          if (parsed.data.mark_deposited !== undefined) {
+            prof.has_deposited = parsed.data.mark_deposited;
+          }
+          if (balDelta !== 0) {
+            prof.balance = Math.max(0, Number((prof.balance + balDelta).toFixed(2)));
+            if (balDelta > 0 && parsed.data.mark_deposited) {
+              prof.has_deposited = true;
+            }
+            ctx.localTransactions.unshift({
+              id: `tx-adm-${Date.now()}`,
+              user_id: telegramId,
+              amount: Math.abs(balDelta),
+              type: balDelta > 0 ? "deposit" : "withdrawal",
+              status: "completed",
+              payment_provider: "Admin Adjustment",
+              reconciled_by: req.adminUser!.email,
+              reconciled_at: nowIso,
+              reconciliation_note: adjNote,
+              metadata: { reason: adjNote, adminAdjusted: true, delta: balDelta },
+              created_at: nowIso,
+            });
+          }
+          if (bonusDelta !== 0) {
+            prof.bonus_balance = Math.max(0, Number((prof.bonus_balance + bonusDelta).toFixed(2)));
+            ctx.localTransactions.unshift({
+              id: `tx-bon-${Date.now()}`,
+              user_id: telegramId,
+              amount: Math.abs(bonusDelta),
+              type: "referral_bonus",
+              status: "completed",
+              payment_provider: "Admin Bonus",
+              reconciled_by: req.adminUser!.email,
+              reconciled_at: nowIso,
+              reconciliation_note: adjNote,
+              metadata: { reason: adjNote, adminAdjusted: true, delta: bonusDelta },
+              created_at: nowIso,
+            });
           }
         }
 
@@ -1157,6 +1586,84 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       } catch (err) {
         console.error("Admin update user error:", err);
         return res.status(500).json({ error: "Failed to update user account." });
+      }
+    },
+  );
+
+  app.delete(
+    "/api/admin/users/:telegramId",
+    requireAdmin("users:write"),
+    async (req: AdminRequest, res: Response) => {
+      if (req.adminUser!.role !== "super_admin") {
+        return res.status(403).json({ error: "Only super_admin can permanently delete player accounts." });
+      }
+
+      const telegramId = Number(req.params.telegramId);
+      if (!Number.isInteger(telegramId) || telegramId <= 0) {
+        return res.status(400).json({ error: "Invalid user ID." });
+      }
+
+      try {
+        if (ctx.supabase) {
+          const { data: existing, error: fetchErr } = await ctx.supabase
+            .from("profiles")
+            .select("telegram_id, username")
+            .eq("telegram_id", telegramId)
+            .maybeSingle();
+
+          if (fetchErr) throw fetchErr;
+          if (!existing) {
+            return res.status(404).json({ error: "User not found." });
+          }
+
+          await ctx.supabase
+            .from("profiles")
+            .update({ referrer_id: null })
+            .eq("referrer_id", telegramId);
+
+          await ctx.supabase.from("payment_proofs").delete().eq("user_id", telegramId);
+          await ctx.supabase.from("current_stakes").delete().eq("user_id", telegramId);
+          await ctx.supabase.from("user_contacts").delete().eq("user_id", telegramId);
+          await ctx.supabase.from("transactions").delete().eq("user_id", telegramId);
+          await ctx.supabase.from("game_history").delete().eq("winner_id", telegramId);
+
+          const { error: delProfErr } = await ctx.supabase
+            .from("profiles")
+            .delete()
+            .eq("telegram_id", telegramId);
+          if (delProfErr) throw delProfErr;
+
+          await ctx.supabase.from("users").delete().eq("telegram_id", telegramId);
+        } else {
+          const idx = ctx.localProfiles.findIndex((p) => p.telegram_id === telegramId);
+          if (idx === -1) return res.status(404).json({ error: "User not found." });
+          ctx.localProfiles.splice(idx, 1);
+
+          for (let i = ctx.localTransactions.length - 1; i >= 0; i--) {
+            if (Number(ctx.localTransactions[i].user_id) === telegramId) {
+              ctx.localTransactions.splice(i, 1);
+            }
+          }
+          for (let i = ctx.localPaymentProofs.length - 1; i >= 0; i--) {
+            if (Number(ctx.localPaymentProofs[i].user_id) === telegramId) {
+              ctx.localPaymentProofs.splice(i, 1);
+            }
+          }
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "user.deleted",
+          "profile",
+          String(telegramId),
+          { deletedBy: req.adminUser!.email },
+        );
+
+        return res.status(200).json({ success: true });
+      } catch (err) {
+        console.error("Admin delete user error:", err);
+        return res.status(500).json({ error: "Failed to delete user account." });
       }
     },
   );
@@ -1389,6 +1896,11 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             txRow.status !== "completed" &&
             parsed.data.status === "completed";
 
+          const isWithdrawalRefund =
+            (txRow.type === "withdrawal" || txRow.type === "withdraw") &&
+            txRow.status !== "failed" &&
+            parsed.data.status === "failed";
+
           const { error: updErr } = await ctx.supabase
             .from("transactions")
             .update({
@@ -1410,21 +1922,60 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               await ctx.supabase
                 .from("profiles")
                 .update({
-                  balance: Number(prof.balance || 0) + Number(txRow.amount || 0),
+                  balance: Number((Number(prof.balance || 0) + Number(txRow.amount || 0)).toFixed(2)),
                   has_deposited: true,
                   updated_at: nowIso,
                 })
                 .eq("telegram_id", txRow.user_id);
             }
           }
+
+          if (isWithdrawalRefund) {
+            const { data: prof } = await ctx.supabase
+              .from("profiles")
+              .select("balance")
+              .eq("telegram_id", txRow.user_id)
+              .maybeSingle();
+            if (prof) {
+              await ctx.supabase
+                .from("profiles")
+                .update({
+                  balance: Number((Number(prof.balance || 0) + Number(txRow.amount || 0)).toFixed(2)),
+                  updated_at: nowIso,
+                })
+                .eq("telegram_id", txRow.user_id);
+            }
+          }
+
+          // Cross-sync matching payment proof if external_ref matches
+          const meta = (txRow.metadata || {}) as Record<string, unknown>;
+          const ref = (txRow.external_ref as string) || (meta.refId as string) || "";
+          if (txRow.type === "deposit" && ref && (parsed.data.status === "completed" || parsed.data.status === "failed")) {
+            await ctx.supabase
+              .from("payment_proofs")
+              .update({
+                status: parsed.data.status === "completed" ? "approved" : "rejected",
+                reviewed_by: req.adminUser!.email,
+                reviewed_at: nowIso,
+              })
+              .eq("user_id", txRow.user_id)
+              .eq("ref_id", ref)
+              .eq("status", "pending");
+          }
         } else {
           const tx = ctx.localTransactions.find((t) => String(t.id) === txId);
           if (!tx) return res.status(404).json({ error: "Transaction not found." });
 
+          const txType = String(tx.type);
+          const txAmount = Number(tx.amount || 0);
           const wasPendingDeposit =
-            tx.type === "deposit" &&
+            txType === "deposit" &&
             tx.status !== "completed" &&
             parsed.data.status === "completed";
+          const isWithdrawalRefund =
+            (txType === "withdrawal" || txType === "withdraw") &&
+            tx.status !== "failed" &&
+            parsed.data.status === "failed";
 
           tx.status = parsed.data.status;
           tx.reconciled_by = req.adminUser!.email;
@@ -1436,9 +1987,34 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               (p) => p.telegram_id === Number(tx.user_id),
             );
             if (prof) {
-              prof.balance = Number((prof.balance + Number(tx.amount || 0)).toFixed(2));
+              prof.balance = Number((prof.balance + txAmount).toFixed(2));
               prof.has_deposited = true;
             }
+          }
+
+          if (isWithdrawalRefund) {
+            const prof = ctx.localProfiles.find(
+              (p) => p.telegram_id === Number(tx.user_id),
+            );
+            if (prof) {
+              prof.balance = Number((prof.balance + txAmount).toFixed(2));
+            }
+          }
+
+          const meta = (tx.metadata || {}) as Record<string, unknown>;
+          const ref = (tx.external_ref as string) || (meta.refId as string) || "";
+          if (txType === "deposit" && ref && (parsed.data.status === "completed" || parsed.data.status === "failed")) {
+            ctx.localPaymentProofs.forEach((p) => {
+              if (
+                Number(p.user_id) === Number(tx.user_id) &&
+                p.ref_id === ref &&
+                p.status === "pending"
+              ) {
+                p.status = parsed.data.status === "completed" ? "approved" : "rejected";
+                p.reviewed_by = req.adminUser!.email;
+                p.reviewed_at = nowIso;
+              }
+            });
           }
         }
 
@@ -1465,6 +2041,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
     async (req: AdminRequest, res: Response) => {
       const schema = z.object({
         status: z.enum(["approved", "rejected"]),
+        amount: z.number().min(0).max(1000000).optional(),
+        note: z.string().max(300).optional(),
+        creditUser: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -1475,22 +2054,211 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       const nowIso = new Date().toISOString();
 
       try {
+        let creditedAmount = 0;
+
         if (ctx.supabase) {
+          const { data: proofRow, error: proofFetchErr } = await ctx.supabase
+            .from("payment_proofs")
+            .select("*")
+            .eq("id", proofId)
+            .maybeSingle();
+
+          if (proofFetchErr) throw proofFetchErr;
+          if (!proofRow) return res.status(404).json({ error: "Payment proof not found." });
+
+          const alreadyApproved = proofRow.status === "approved";
+          const effectiveAmount =
+            typeof parsed.data.amount === "number" && parsed.data.amount > 0
+              ? Number(parsed.data.amount)
+              : Number(proofRow.amount || 0);
+
+          const proofUpdate: Record<string, unknown> = {
+            status: parsed.data.status,
+            reviewed_by: req.adminUser!.email,
+            reviewed_at: nowIso,
+          };
+          if (typeof parsed.data.amount === "number" && parsed.data.amount >= 0) {
+            proofUpdate.amount = effectiveAmount;
+          }
+          if (parsed.data.note?.trim()) {
+            proofUpdate.notes = proofRow.notes
+              ? `${proofRow.notes} | Admin: ${parsed.data.note.trim()}`
+              : `Admin: ${parsed.data.note.trim()}`;
+          }
+
           const { error } = await ctx.supabase
             .from("payment_proofs")
-            .update({
-              status: parsed.data.status,
-              reviewed_by: req.adminUser!.email,
-              reviewed_at: nowIso,
-            })
+            .update(proofUpdate)
             .eq("id", proofId);
           if (error) throw error;
+
+          const proofUserId = Number(proofRow.user_id || 0);
+          if (proofUserId > 0) {
+            // Check if a matching deposit transaction exists by external_ref
+            const { data: matchingTxs } = await ctx.supabase
+              .from("transactions")
+              .select("*")
+              .eq("user_id", proofUserId)
+              .eq("type", "deposit")
+              .order("created_at", { ascending: false })
+              .limit(20);
+
+            const matchingTx = (matchingTxs || []).find((t) => {
+              const meta = (t.metadata || {}) as Record<string, unknown>;
+              const txRef = String(t.external_ref || meta.refId || "").trim().toLowerCase();
+              return txRef && txRef === String(proofRow.ref_id || "").trim().toLowerCase();
+            });
+
+            if (parsed.data.status === "approved" && !alreadyApproved) {
+              const amountToCredit = effectiveAmount || Number(matchingTx?.amount || 0);
+
+              if (matchingTx) {
+                if (matchingTx.status !== "completed") {
+                  await ctx.supabase
+                    .from("transactions")
+                    .update({
+                      status: "completed",
+                      amount: amountToCredit > 0 ? amountToCredit : matchingTx.amount,
+                      reconciled_by: req.adminUser!.email,
+                      reconciled_at: nowIso,
+                      reconciliation_note:
+                        parsed.data.note?.trim() || "Approved via payment proof verification",
+                    })
+                    .eq("id", matchingTx.id);
+                }
+              } else if (amountToCredit > 0 && parsed.data.creditUser !== false) {
+                await ctx.supabase.from("transactions").insert([
+                  {
+                    user_id: proofUserId,
+                    amount: amountToCredit,
+                    type: "deposit",
+                    status: "completed",
+                    payment_provider: proofRow.provider || "Telebirr",
+                    external_ref: proofRow.ref_id,
+                    reconciled_by: req.adminUser!.email,
+                    reconciled_at: nowIso,
+                    reconciliation_note:
+                      parsed.data.note?.trim() || "Approved via payment proof verification",
+                    metadata: {
+                      provider: proofRow.provider || "Telebirr",
+                      refId: proofRow.ref_id,
+                      proofId,
+                    },
+                  },
+                ]);
+              }
+
+              if (
+                amountToCredit > 0 &&
+                parsed.data.creditUser !== false &&
+                (!matchingTx || matchingTx.status !== "completed")
+              ) {
+                const { data: prof } = await ctx.supabase
+                  .from("profiles")
+                  .select("balance")
+                  .eq("telegram_id", proofUserId)
+                  .maybeSingle();
+                if (prof) {
+                  await ctx.supabase
+                    .from("profiles")
+                    .update({
+                      balance: Number((Number(prof.balance || 0) + amountToCredit).toFixed(2)),
+                      has_deposited: true,
+                      updated_at: nowIso,
+                    })
+                    .eq("telegram_id", proofUserId);
+                  creditedAmount = amountToCredit;
+                }
+              }
+            } else if (parsed.data.status === "rejected" && matchingTx && matchingTx.status === "pending") {
+              await ctx.supabase
+                .from("transactions")
+                .update({
+                  status: "failed",
+                  reconciled_by: req.adminUser!.email,
+                  reconciled_at: nowIso,
+                  reconciliation_note:
+                    parsed.data.note?.trim() || "Payment proof rejected by admin",
+                })
+                .eq("id", matchingTx.id);
+            }
+          }
         } else {
           const proof = ctx.localPaymentProofs.find((p) => p.id === proofId);
           if (!proof) return res.status(404).json({ error: "Payment proof not found." });
+
+          const alreadyApproved = proof.status === "approved";
+          const effectiveAmount =
+            typeof parsed.data.amount === "number" && parsed.data.amount > 0
+              ? Number(parsed.data.amount)
+              : Number(proof.amount || 0);
+
           proof.status = parsed.data.status;
           proof.reviewed_by = req.adminUser!.email;
           proof.reviewed_at = nowIso;
+          if (typeof parsed.data.amount === "number" && parsed.data.amount >= 0) {
+            proof.amount = effectiveAmount;
+          }
+          if (parsed.data.note?.trim()) {
+            proof.notes = proof.notes
+              ? `${proof.notes} | Admin: ${parsed.data.note.trim()}`
+              : `Admin: ${parsed.data.note.trim()}`;
+          }
+
+          const proofUserId = Number(proof.user_id || 0);
+          if (proofUserId > 0) {
+            const matchingTx = ctx.localTransactions.find((t) => {
+              if (Number(t.user_id) !== proofUserId || String(t.type) !== "deposit") return false;
+              const meta = (t.metadata || {}) as Record<string, unknown>;
+              const txRef = String(t.external_ref || meta.refId || "").trim().toLowerCase();
+              return txRef && txRef === String(proof.ref_id || "").trim().toLowerCase();
+            });
+
+            if (parsed.data.status === "approved" && !alreadyApproved) {
+              const amountToCredit = effectiveAmount || Number(matchingTx?.amount || 0);
+              const alreadyCompletedTx = matchingTx?.status === "completed";
+
+              if (matchingTx && !alreadyCompletedTx) {
+                matchingTx.status = "completed";
+                if (amountToCredit > 0) matchingTx.amount = amountToCredit;
+                matchingTx.reconciled_by = req.adminUser!.email;
+                matchingTx.reconciled_at = nowIso;
+                matchingTx.reconciliation_note =
+                  parsed.data.note?.trim() || "Approved via payment proof verification";
+              } else if (!matchingTx && amountToCredit > 0 && parsed.data.creditUser !== false) {
+                ctx.localTransactions.unshift({
+                  id: `tx-proof-${Date.now()}`,
+                  user_id: proofUserId,
+                  amount: amountToCredit,
+                  type: "deposit",
+                  status: "completed",
+                  payment_provider: proof.provider || "Telebirr",
+                  external_ref: proof.ref_id,
+                  reconciled_by: req.adminUser!.email,
+                  reconciled_at: nowIso,
+                  reconciliation_note:
+                    parsed.data.note?.trim() || "Approved via payment proof verification",
+                  metadata: { provider: proof.provider || "Telebirr", refId: proof.ref_id, proofId },
+                  created_at: nowIso,
+                });
+              }
+
+              if (amountToCredit > 0 && parsed.data.creditUser !== false && !alreadyCompletedTx) {
+                const prof = ctx.localProfiles.find((p) => p.telegram_id === proofUserId);
+                if (prof) {
+                  prof.balance = Number((prof.balance + amountToCredit).toFixed(2));
+                  prof.has_deposited = true;
+                  creditedAmount = amountToCredit;
+                }
+              }
+            } else if (parsed.data.status === "rejected" && matchingTx && matchingTx.status === "pending") {
+              matchingTx.status = "failed";
+              matchingTx.reconciled_by = req.adminUser!.email;
+              matchingTx.reconciled_at = nowIso;
+              matchingTx.reconciliation_note =
+                parsed.data.note?.trim() || "Payment proof rejected by admin";
+            }
+          }
         }
 
         await recordAuditLog(
@@ -1499,10 +2267,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           `payment_proof.${parsed.data.status}`,
           "payment_proof",
           proofId,
-          {},
+          { ...parsed.data, creditedAmount },
         );
 
-        return res.status(200).json({ success: true });
+        return res.status(200).json({ success: true, creditedAmount });
       } catch (err) {
         console.error("Admin review payment proof error:", err);
         return res.status(500).json({ error: "Failed to update payment proof." });
@@ -1685,7 +2453,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             created_at: m.created_at,
           }));
         } else {
-          teamMembers = localAdmins.map(({ password: _pw, ...rest }) => {
+          teamMembers = localAdmins.map(({ passwordHash: _pw, ...rest }) => {
             void _pw;
             return rest;
           });
@@ -1786,7 +2554,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             id: newId,
             email: normalizedEmail,
             full_name: parsed.data.full_name.trim(),
-            password: process.env.ADMIN_BOOTSTRAP_PASSWORD || "Admin@Ethio2026!",
+            passwordHash: "",
             role: parsed.data.role,
             permissions,
             is_active: true,

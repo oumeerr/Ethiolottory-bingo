@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from "react";
-import { Search, UserCheck, Ban, AlertTriangle, X, ShieldCheck } from "lucide-react";
-import { fetchAdminUsers, updateAdminUser } from "../../services/adminApi";
+import { Search, UserCheck, Ban, AlertTriangle, X, ShieldCheck, Trash2 } from "lucide-react";
+import { fetchAdminUsers, updateAdminUser, deleteAdminUser } from "../../services/adminApi";
 import type { AdminSessionUser, AdminUserRecord, PaginatedResponse } from "../../types/admin";
 import { PaginationBar, StatusLabel } from "./AdminCharts";
 
@@ -23,6 +23,12 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
   const [error, setError] = useState<string | null>(null);
   const [selectedUser, setSelectedUser] = useState<AdminUserRecord | null>(null);
   const [mutatingId, setMutatingId] = useState<number | null>(null);
+  const [balanceDelta, setBalanceDelta] = useState("");
+  const [bonusDelta, setBonusDelta] = useState("");
+  const [markDeposited, setMarkDeposited] = useState(false);
+  const [adjNote, setAdjNote] = useState("");
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -50,16 +56,47 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
 
   const handleUpdateUser = async (
     telegramId: number,
-    updates: { account_status?: "active" | "suspended" | "flagged"; phone_verified?: boolean },
+    updates: {
+      account_status?: "active" | "suspended" | "flagged";
+      phone_verified?: boolean;
+      balance_adjustment?: number;
+      bonus_adjustment?: number;
+      mark_deposited?: boolean;
+      adjustment_note?: string;
+    },
   ) => {
     if (!canWrite) return;
     setMutatingId(telegramId);
+    setActionMsg(null);
+    setError(null);
     try {
       await updateAdminUser(telegramId, updates);
       await loadUsers();
       if (selectedUser?.telegram_id === telegramId) {
-        setSelectedUser((prev) => (prev ? { ...prev, ...updates } : null));
+        setSelectedUser((prev) => {
+          if (!prev) return null;
+          const nextBal =
+            updates.balance_adjustment !== undefined
+              ? Math.max(0, Number((prev.balance + updates.balance_adjustment).toFixed(2)))
+              : prev.balance;
+          const nextBon =
+            updates.bonus_adjustment !== undefined
+              ? Math.max(0, Number((prev.bonus_balance + updates.bonus_adjustment).toFixed(2)))
+              : prev.bonus_balance;
+          return {
+            ...prev,
+            account_status: updates.account_status ?? prev.account_status,
+            phone_verified: updates.phone_verified ?? prev.phone_verified,
+            has_deposited:
+              updates.mark_deposited !== undefined
+                ? updates.mark_deposited
+                : prev.has_deposited,
+            balance: nextBal,
+            bonus_balance: nextBon,
+          };
+        });
       }
+      setActionMsg("Player account updated and synced.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update user.");
     } finally {
@@ -221,7 +258,15 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                     <td className="py-3.5 px-5 text-right">
                       <button
                         type="button"
-                        onClick={() => setSelectedUser(u)}
+                        onClick={() => {
+                          setSelectedUser(u);
+                          setBalanceDelta("");
+                          setBonusDelta("");
+                          setMarkDeposited(u.has_deposited);
+                          setAdjNote("");
+                          setActionMsg(null);
+                          setConfirmDeleteId(null);
+                        }}
                         className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
                       >
                         Inspect
@@ -313,74 +358,209 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
               </div>
 
               {canWrite ? (
-                <div className="border-t border-slate-200 pt-5 space-y-3">
-                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                    Moderation & Verification Actions
-                  </div>
-                  <div className="grid grid-cols-1 gap-2">
+                <div className="border-t border-slate-200 pt-5 space-y-5">
+                  {actionMsg && (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs font-semibold text-emerald-700">
+                      {actionMsg}
+                    </div>
+                  )}
+
+                  {/* Wallet & Bonus Adjustment */}
+                  <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                      Wallet & Bonus Adjustment
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Main Delta (+/- ETB)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={balanceDelta}
+                          onChange={(e) => setBalanceDelta(e.target.value)}
+                          placeholder="+100 or -50"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Bonus Delta (+/- ETB)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={bonusDelta}
+                          onChange={(e) => setBonusDelta(e.target.value)}
+                          placeholder="+25"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono bg-white"
+                        />
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={adjNote}
+                      onChange={(e) => setAdjNote(e.target.value)}
+                      placeholder="Adjustment reason (shown in audit & player ledger)"
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs bg-white"
+                    />
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={markDeposited}
+                        onChange={(e) => setMarkDeposited(e.target.checked)}
+                      />
+                      <span>Mark account as deposited (`has_deposited`)</span>
+                    </label>
                     <button
                       type="button"
-                      disabled={mutatingId === selectedUser.telegram_id}
-                      onClick={() =>
-                        void handleUpdateUser(selectedUser.telegram_id, {
-                          phone_verified: !selectedUser.phone_verified,
-                        })
+                      disabled={
+                        mutatingId === selectedUser.telegram_id ||
+                        (!balanceDelta.trim() &&
+                          !bonusDelta.trim() &&
+                          markDeposited === selectedUser.has_deposited)
                       }
-                      className="w-full py-2.5 px-4 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center justify-center gap-2"
+                      onClick={async () => {
+                        const balNum = balanceDelta.trim() ? Number(balanceDelta) : 0;
+                        const bonNum = bonusDelta.trim() ? Number(bonusDelta) : 0;
+                        if (Number.isNaN(balNum) || Number.isNaN(bonNum)) return;
+                        await handleUpdateUser(selectedUser.telegram_id, {
+                          balance_adjustment: balNum || undefined,
+                          bonus_adjustment: bonNum || undefined,
+                          mark_deposited: markDeposited,
+                          adjustment_note: adjNote.trim() || undefined,
+                        });
+                        setBalanceDelta("");
+                        setBonusDelta("");
+                        setAdjNote("");
+                      }}
+                      className="w-full py-2 px-4 rounded-xl bg-[#0A1628] text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
                     >
-                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                      {selectedUser.phone_verified
-                        ? "Mark Phone Unverified"
-                        : "Verify Player Phone"}
+                      Apply Balance Update
                     </button>
+                  </div>
 
-                    {selectedUser.account_status !== "active" && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                      Moderation & Verification Actions
+                    </div>
+                    <div className="grid grid-cols-1 gap-2">
                       <button
                         type="button"
                         disabled={mutatingId === selectedUser.telegram_id}
                         onClick={() =>
                           void handleUpdateUser(selectedUser.telegram_id, {
-                            account_status: "active",
+                            phone_verified: !selectedUser.phone_verified,
                           })
                         }
-                        className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 flex items-center justify-center gap-2"
+                        className="w-full py-2.5 px-4 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center justify-center gap-2"
                       >
-                        <UserCheck className="w-4 h-4" />
-                        Restore Active Status
+                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                        {selectedUser.phone_verified
+                          ? "Mark Phone Unverified"
+                          : "Verify Player Phone"}
                       </button>
-                    )}
 
-                    {selectedUser.account_status !== "flagged" && (
-                      <button
-                        type="button"
-                        disabled={mutatingId === selectedUser.telegram_id}
-                        onClick={() =>
-                          void handleUpdateUser(selectedUser.telegram_id, {
-                            account_status: "flagged",
-                          })
-                        }
-                        className="w-full py-2.5 px-4 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 flex items-center justify-center gap-2"
-                      >
-                        <AlertTriangle className="w-4 h-4" />
-                        Flag Account for Review
-                      </button>
-                    )}
+                      {selectedUser.account_status !== "active" && (
+                        <button
+                          type="button"
+                          disabled={mutatingId === selectedUser.telegram_id}
+                          onClick={() =>
+                            void handleUpdateUser(selectedUser.telegram_id, {
+                              account_status: "active",
+                            })
+                          }
+                          className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 flex items-center justify-center gap-2"
+                        >
+                          <UserCheck className="w-4 h-4" />
+                          Restore Active Status
+                        </button>
+                      )}
 
-                    {selectedUser.account_status !== "suspended" && (
-                      <button
-                        type="button"
-                        disabled={mutatingId === selectedUser.telegram_id}
-                        onClick={() =>
-                          void handleUpdateUser(selectedUser.telegram_id, {
-                            account_status: "suspended",
-                          })
-                        }
-                        className="w-full py-2.5 px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 flex items-center justify-center gap-2"
-                      >
-                        <Ban className="w-4 h-4" />
-                        Suspend Account
-                      </button>
-                    )}
+                      {selectedUser.account_status !== "flagged" && (
+                        <button
+                          type="button"
+                          disabled={mutatingId === selectedUser.telegram_id}
+                          onClick={() =>
+                            void handleUpdateUser(selectedUser.telegram_id, {
+                              account_status: "flagged",
+                            })
+                          }
+                          className="w-full py-2.5 px-4 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 flex items-center justify-center gap-2"
+                        >
+                          <AlertTriangle className="w-4 h-4" />
+                          Flag Account for Review
+                        </button>
+                      )}
+
+                      {selectedUser.account_status !== "suspended" && (
+                        <button
+                          type="button"
+                          disabled={mutatingId === selectedUser.telegram_id}
+                          onClick={() =>
+                            void handleUpdateUser(selectedUser.telegram_id, {
+                              account_status: "suspended",
+                            })
+                          }
+                          className="w-full py-2.5 px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 flex items-center justify-center gap-2"
+                        >
+                          <Ban className="w-4 h-4" />
+                          Suspend Account
+                        </button>
+                      )}
+
+                      {admin.role === "super_admin" && (
+                        <div className="pt-2 border-t border-slate-200 mt-1">
+                          {confirmDeleteId === selectedUser.telegram_id ? (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={mutatingId === selectedUser.telegram_id}
+                                onClick={async () => {
+                                  setMutatingId(selectedUser.telegram_id);
+                                  setError(null);
+                                  try {
+                                    await deleteAdminUser(selectedUser.telegram_id);
+                                    setSelectedUser(null);
+                                    setConfirmDeleteId(null);
+                                    await loadUsers();
+                                  } catch (err) {
+                                    setError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : "Failed to delete user.",
+                                    );
+                                  } finally {
+                                    setMutatingId(null);
+                                  }
+                                }}
+                                className="flex-1 py-2 px-3 rounded-xl bg-red-700 text-white text-xs font-bold hover:bg-red-800"
+                              >
+                                Confirm Permanent Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="py-2 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={mutatingId === selectedUser.telegram_id}
+                              onClick={() => setConfirmDeleteId(selectedUser.telegram_id)}
+                              className="w-full py-2 px-4 rounded-xl border border-red-200 text-red-700 text-xs font-semibold hover:bg-red-50 flex items-center justify-center gap-2"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              Delete Account Permanently
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : (

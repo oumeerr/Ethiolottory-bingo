@@ -15,38 +15,59 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
   const [newUsername, setNewUsername] = useState(user.username);
   const [newPhone, setNewPhone] = useState(user.phone || user.mobile || "");
   const [loading, setLoading] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const bonusBalance = user.bonus_balance || 0;
   const referralId = getUserReferralId(user);
   const inviteLink = buildInviteLink(referralId);
+  const savedPhone = (user.phone || user.mobile || "").trim();
+
+  const openEditor = () => {
+    setNewUsername(user.username);
+    setNewPhone(savedPhone);
+    setFeedback(null);
+    setEditing(true);
+  };
 
   const handleSave = async () => {
     if (!newUsername.trim()) return;
 
     setLoading(true);
+    setFeedback(null);
     try {
       const response = await fetch("/api/profile/update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: user.telegram_id,
-          username: newUsername,
-          phone: newPhone
-        })
+          username: newUsername.trim(),
+          phone: newPhone.trim(),
+        }),
       });
 
-      if (!response.ok) throw new Error("Update failed");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || t("profileUpdateFailedMsg"));
+      }
+
+      const updatedPhone =
+        (data.profile?.phone as string | undefined) ?? newPhone.trim();
+      const updatedUsername =
+        (data.profile?.username as string | undefined) ?? newUsername.trim();
 
       setUser((prev) => ({
         ...prev,
-        username: newUsername,
-        mobile: newPhone,
-        phone: newPhone
+        username: updatedUsername,
+        mobile: updatedPhone || "",
+        phone: updatedPhone || "",
       }));
+      setNewUsername(updatedUsername);
+      setNewPhone(updatedPhone || "");
       setEditing(false);
-    } catch (error) {
-      console.error(error);
-      alert("Failed to update profile");
+      setFeedback({ type: "success", text: t("profileUpdatedMsg") });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("profileUpdateFailedMsg");
+      setFeedback({ type: "error", text: msg });
     } finally {
       setLoading(false);
     }
@@ -61,10 +82,26 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
             alt={user.username}
             className="w-24 h-24 rounded-full border-4 border-white shadow-xl"
           />
-          <button className="absolute bottom-0 right-0 w-8 h-8 bg-hb-gold text-hb-blueblack rounded-full flex items-center justify-center shadow-lg">
+          <button
+            type="button"
+            onClick={openEditor}
+            className="absolute bottom-0 right-0 w-8 h-8 bg-hb-gold text-hb-blueblack rounded-full flex items-center justify-center shadow-lg"
+          >
             <i className="fas fa-camera text-xs"></i>
           </button>
         </div>
+
+        {feedback && (
+          <div
+            className={`w-full max-w-[300px] mb-4 px-3.5 py-2.5 rounded-xl border text-xs font-bold ${
+              feedback.type === "success"
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+                : "bg-red-500/10 border-red-500/30 text-red-400"
+            }`}
+          >
+            {feedback.text}
+          </div>
+        )}
 
         {editing ? (
           <div className="flex flex-col items-stretch gap-4 animate-in fade-in zoom-in duration-200 w-full max-w-[300px]">
@@ -87,7 +124,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
                 value={newPhone}
                 onChange={(e) => setNewPhone(e.target.value)}
                 className="w-full bg-[#1A1A1A] border border-hb-border px-4 py-3 rounded-2xl font-bold outline-none text-white focus:border-hb-gold/50 transition-colors"
-                placeholder="+251..."
+                placeholder="+251912345678"
               />
             </div>
 
@@ -101,7 +138,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
                 {t("saveChanges")}
               </button>
               <button
-                onClick={() => setEditing(false)}
+                onClick={() => { setEditing(false); setFeedback(null); }}
                 disabled={loading}
                 className="px-6 bg-hb-surface border border-hb-border text-hb-muted font-black text-[11px] uppercase tracking-widest h-12 rounded-2xl active:scale-95 transition-transform"
               >
@@ -115,7 +152,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
               {user.username}
             </h2>
             <button
-              onClick={() => setEditing(true)}
+              onClick={openEditor}
               className="text-gray-300 hover:text-gray-500 transition-colors"
             >
               <i className="fas fa-edit text-sm"></i>
@@ -133,7 +170,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
             type="button"
             onClick={() => {
               navigator.clipboard.writeText(referralId);
-              alert(`ID ${referralId} — ${t("copied")}`);
+              setFeedback({ type: "success", text: `ID ${referralId} — ${t("copied")}` });
             }}
             className="text-xs font-black text-hb-gold font-mono select-all flex items-center gap-2 hover:brightness-110"
           >
@@ -141,14 +178,46 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
             <i className="fas fa-copy text-[10px] opacity-70"></i>
           </button>
         </div>
-        <div className="bg-hb-surface p-3 rounded-xl border border-hb-border w-full flex justify-between items-center">
+        <div className="bg-hb-surface p-3 rounded-xl border border-hb-border w-full flex justify-between items-center gap-2">
           <span className="text-[10px] font-bold text-hb-muted uppercase">
             {t("linkedMobile")}
           </span>
-          <span className="text-xs font-black text-hb-gold font-mono italic">
-            {user.phone || user.mobile || t("waitingForSync")}
-          </span>
+          {savedPhone ? (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-black text-hb-gold font-mono">
+                {savedPhone}
+              </span>
+              <span
+                className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md border ${
+                  user.phone_verified
+                    ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                    : "bg-amber-500/15 text-amber-400 border-amber-500/30"
+                }`}
+              >
+                {user.phone_verified ? t("verifiedBadge") : t("unverifiedBadge")}
+              </span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={openEditor}
+              className="text-[11px] font-black text-amber-400 hover:underline flex items-center gap-1.5"
+            >
+              <i className="fas fa-plus-circle text-[10px]"></i>
+              {t("addPhoneNumberBtn")}
+            </button>
+          )}
         </div>
+        {user.email && (
+          <div className="bg-hb-surface p-3 rounded-xl border border-hb-border w-full flex justify-between items-center gap-2">
+            <span className="text-[10px] font-bold text-hb-muted uppercase">
+              {t("emailLabel")}
+            </span>
+            <span className="text-xs font-bold text-white truncate max-w-[65%]">
+              {user.email}
+            </span>
+          </div>
+        )}
         <div className="bg-hb-surface p-3 rounded-xl border border-hb-border w-full flex justify-between items-center">
           <span className="text-[10px] font-bold text-hb-muted uppercase">
             {t("bonusFunds")}
@@ -201,7 +270,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
               <button
                 onClick={() => {
                   navigator.clipboard.writeText(inviteLink);
-                  alert(t("copied"));
+                  setFeedback({ type: "success", text: t("copied") });
                 }}
                 className="bg-hb-gold text-hb-blueblack px-3 py-1.5 rounded-xl text-[10px] font-bold whitespace-nowrap active:scale-95 transition-transform"
               >

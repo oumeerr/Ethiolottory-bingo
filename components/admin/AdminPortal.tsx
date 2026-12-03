@@ -13,6 +13,7 @@ import {
   X,
   ArrowLeft,
   Database,
+  RefreshCw,
 } from "lucide-react";
 import { adminLogout, getAdminSession } from "../../services/adminApi";
 import type {
@@ -55,6 +56,7 @@ const AdminPortal: React.FC = () => {
   const [checkingSession, setCheckingSession] = useState(true);
   const [activePage, setActivePage] = useState<AdminPageId>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -85,10 +87,12 @@ const AdminPortal: React.FC = () => {
     return (
       <div className="min-h-screen bg-[#0A1628] text-white flex items-center justify-center p-6 font-sans">
         <div className="flex flex-col items-center gap-4">
-          <div className="w-12 h-12 rounded-2xl bg-[#0F1D32] border border-yellow-400/40 flex items-center justify-center font-black italic text-lg">
-            <span className="text-green-500">E</span>
-            <span className="text-yellow-400">L</span>
-            <span className="text-red-500">B</span>
+          <div className="w-14 h-14 rounded-2xl bg-sky-500/10 border border-sky-400/30 p-2 flex items-center justify-center">
+            <img
+              src="/assets/ethiolottory-logo.png"
+              alt="ETHIOLOTTORY BINGO"
+              className="w-full h-full object-contain"
+            />
           </div>
           <p className="text-xs font-semibold tracking-wider uppercase text-slate-400">
             Verifying administrator session...
@@ -128,15 +132,16 @@ const AdminPortal: React.FC = () => {
       {/* Brand */}
       <div className="px-5 py-5 border-b border-slate-800 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#0A1628] border border-yellow-400/40 flex items-center justify-center font-black italic text-sm shrink-0">
-            <span className="text-green-500">E</span>
-            <span className="text-yellow-400">L</span>
-            <span className="text-red-500">B</span>
+          <div className="w-10 h-10 rounded-xl bg-sky-500/10 border border-sky-400/30 p-1.5 flex items-center justify-center shrink-0">
+            <img
+              src="/assets/ethiolottory-logo.png"
+              alt="ETHIOLOTTORY BINGO"
+              className="w-full h-full object-contain"
+            />
           </div>
           <div className="leading-tight">
-            <div className="text-sm font-black italic tracking-tight uppercase">
-              <span className="text-green-500">ETHIO</span>
-              <span className="text-yellow-400">LOTTORY</span>
+            <div className="text-sm font-black italic tracking-tight uppercase text-sky-400">
+              ETHIOLOTTORY <span className="text-sky-300">BINGO</span>
             </div>
             <div className="text-[11px] font-semibold text-slate-400">Admin Console</div>
           </div>
@@ -248,7 +253,16 @@ const AdminPortal: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setRefreshTick((k) => k + 1)}
+              title="Refresh admin data"
+              className="px-3 py-1.5 rounded-xl bg-[#0A1628] border border-slate-700 hover:border-sky-400/60 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
             <div
               className={`px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 ${
                 dataMode === "supabase_live"
@@ -257,7 +271,7 @@ const AdminPortal: React.FC = () => {
               }`}
             >
               <Database className="w-3.5 h-3.5" />
-              <span>
+              <span className="hidden sm:inline">
                 {dataMode === "supabase_live"
                   ? "Live Supabase PostgreSQL"
                   : "Local In-Memory Demo Store"}
@@ -267,7 +281,7 @@ const AdminPortal: React.FC = () => {
         </header>
 
         {/* Active Page Canvas */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto" key={`${resolvedPage}-${refreshTick}`}>
           {resolvedPage === "overview" && (
             <AdminOverviewPage onNavigate={setActivePage} />
           )}

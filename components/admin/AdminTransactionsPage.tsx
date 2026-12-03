@@ -43,6 +43,13 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
   );
   const [reconcileNote, setReconcileNote] = useState("");
   const [creditUserOnConfirm, setCreditUserOnConfirm] = useState(true);
+  const [reviewProof, setReviewProof] = useState<{
+    proof: AdminPaymentProofRecord;
+    decision: "approved" | "rejected";
+  } | null>(null);
+  const [proofAmount, setProofAmount] = useState("");
+  const [proofNote, setProofNote] = useState("");
+  const [proofCreditUser, setProofCreditUser] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -105,17 +112,44 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
     }
   };
 
-  const handleProofReview = async (
+  const openProofReviewModal = (
     proof: AdminPaymentProofRecord,
-    nextStatus: "approved" | "rejected",
+    decision: "approved" | "rejected",
   ) => {
-    if (!canReconcile) return;
+    setReviewProof({ proof, decision });
+    setProofAmount(proof.amount > 0 ? String(proof.amount) : "");
+    setProofNote("");
+    setProofCreditUser(decision === "approved");
+  };
+
+  const handleProofReviewSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canReconcile || !reviewProof) return;
     setSubmitting(true);
     setError(null);
     setActionBanner(null);
     try {
-      await reviewAdminPaymentProof(proof.id, nextStatus);
-      setActionBanner(`Payment proof ${proof.ref_id} marked as ${nextStatus}.`);
+      const parsedAmount = proofAmount.trim() ? Number(proofAmount) : undefined;
+      const res = await reviewAdminPaymentProof(
+        reviewProof.proof.id,
+        reviewProof.decision,
+        {
+          amount:
+            parsedAmount !== undefined && !Number.isNaN(parsedAmount)
+              ? parsedAmount
+              : undefined,
+          note: proofNote.trim() || undefined,
+          creditUser: reviewProof.decision === "approved" ? proofCreditUser : false,
+        },
+      );
+      const creditedMsg =
+        res.creditedAmount && res.creditedAmount > 0
+          ? ` Credited ${res.creditedAmount.toLocaleString()} ETB to player.`
+          : "";
+      setActionBanner(
+        `Payment proof ${reviewProof.proof.ref_id} marked as ${reviewProof.decision}.${creditedMsg}`,
+      );
+      setReviewProof(null);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to review payment proof.");
@@ -446,7 +480,7 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                             <button
                               type="button"
                               disabled={submitting}
-                              onClick={() => void handleProofReview(proof, "approved")}
+                              onClick={() => openProofReviewModal(proof, "approved")}
                               className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                             >
                               Approve
@@ -454,7 +488,7 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                             <button
                               type="button"
                               disabled={submitting}
-                              onClick={() => void handleProofReview(proof, "rejected")}
+                              onClick={() => openProofReviewModal(proof, "rejected")}
                               className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 text-xs font-semibold cursor-pointer disabled:opacity-50"
                             >
                               Reject
@@ -576,6 +610,125 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                   className="px-4 py-2 rounded-xl bg-[#0A1628] hover:bg-slate-800 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
                 >
                   {submitting ? "Saving..." : "Save Reconciliation"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Proof Review Modal */}
+      {reviewProof && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-md shadow-2xl text-slate-900 overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {reviewProof.decision === "approved"
+                    ? "Approve Payment Proof"
+                    : "Reject Payment Proof"}
+                </h3>
+                <p className="text-xs text-slate-500 font-mono mt-0.5">
+                  Ref: {reviewProof.proof.ref_id}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewProof(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleProofReviewSubmit} className="p-6 space-y-4">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Player</span>
+                  <span className="font-semibold text-slate-900">
+                    {reviewProof.proof.username} (ID: {reviewProof.proof.user_id})
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Provider</span>
+                  <span className="font-semibold uppercase text-slate-900">
+                    {reviewProof.proof.provider}
+                  </span>
+                </div>
+              </div>
+
+              {reviewProof.decision === "approved" && (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Confirmed Deposit Amount (ETB)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={proofAmount}
+                      onChange={(e) => setProofAmount(e.target.value)}
+                      placeholder="e.g. 500"
+                      className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 bg-white font-mono"
+                    />
+                  </div>
+
+                  <label className="flex items-start gap-2.5 text-xs text-slate-700 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                    <input
+                      type="checkbox"
+                      checked={proofCreditUser}
+                      onChange={(e) => setProofCreditUser(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Credit confirmed ETB amount to player wallet, mark{" "}
+                      <span className="font-mono">has_deposited = true</span>, and complete
+                      matching deposit ledger entry.
+                    </span>
+                  </label>
+                </>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Review Note (visible to player & audit log)
+                </label>
+                <textarea
+                  rows={2}
+                  value={proofNote}
+                  onChange={(e) => setProofNote(e.target.value)}
+                  placeholder={
+                    reviewProof.decision === "approved"
+                      ? "Verified Telebirr / CBE transfer..."
+                      : "Reference ID not found or receipt unclear..."
+                  }
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm text-slate-900"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewProof(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className={`px-4 py-2 rounded-xl text-white text-xs font-bold disabled:opacity-50 cursor-pointer ${
+                    reviewProof.decision === "approved"
+                      ? "bg-emerald-600 hover:bg-emerald-700"
+                      : "bg-red-600 hover:bg-red-700"
+                  }`}
+                >
+                  {submitting
+                    ? "Saving..."
+                    : reviewProof.decision === "approved"
+                      ? "Confirm & Credit"
+                      : "Reject Proof"}
                 </button>
               </div>
             </form>

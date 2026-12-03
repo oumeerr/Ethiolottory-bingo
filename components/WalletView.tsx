@@ -8,6 +8,8 @@ interface WalletViewProps {
   user: User;
   setUser: React.Dispatch<React.SetStateAction<User>>;
   lang: Language;
+  syncedTransactions?: Transaction[];
+  onSyncNow?: () => Promise<void> | void;
 }
 
 type PaymentMethod = "telebirr" | "cbe";
@@ -117,7 +119,13 @@ const MethodButton: React.FC<MethodButtonProps> = ({
   );
 };
 
-const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
+const WalletView: React.FC<WalletViewProps> = ({
+  user,
+  setUser,
+  lang,
+  syncedTransactions = [],
+  onSyncNow,
+}) => {
   const t = createTranslator(lang);
   const [activeTab, setActiveTab] = useState<
     "deposit" | "withdraw" | "transfer" | "bonus"
@@ -141,47 +149,21 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
   const [loading, setLoading] = useState(false);
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [applyingInvite, setApplyingInvite] = useState(false);
-
-  const [depositHistory, setDepositHistory] = useState<Transaction[]>(() => {
-    const saved = localStorage.getItem("hb_deposits");
-    return saved ? JSON.parse(saved) : [];
-  });
-  const [withdrawHistory, setWithdrawHistory] = useState<Transaction[]>(() => {
-    const saved = localStorage.getItem("hb_withdrawals");
-    return saved ? JSON.parse(saved) : [];
-  });
   const [withdrawMethod, setWithdrawMethod] = useState<PaymentMethod>("telebirr");
-  const [transferHistory, setTransferHistory] = useState<Transaction[]>(() => {
-    const saved = localStorage.getItem("hb_transfers");
-    return saved ? JSON.parse(saved) : [];
-  });
-  const [bonusHistory, setBonusHistory] = useState<Transaction[]>(() => {
-    const saved = localStorage.getItem("hb_bonus_history");
-    if (saved) return JSON.parse(saved);
-    return [
-      {
-        id: "init_bonus",
-        type: "bonus",
-        amount: APP_CONFIG.BONUS.NEW_USER_ETB,
-        status: "completed",
-        created_at: new Date().toISOString(),
-        metadata: { reason: "New User Welcome Bonus (25 ETB)" },
-      },
-    ];
-  });
+  const [walletNotice, setWalletNotice] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const [localOptimisticTxs, setLocalOptimisticTxs] = useState<Transaction[]>([]);
+
+  const showWalletNotice = (type: "success" | "error", text: string) => {
+    setWalletNotice({ type, text });
+  };
 
   useEffect(() => {
-    localStorage.setItem("hb_deposits", JSON.stringify(depositHistory));
-  }, [depositHistory]);
-  useEffect(() => {
-    localStorage.setItem("hb_withdrawals", JSON.stringify(withdrawHistory));
-  }, [withdrawHistory]);
-  useEffect(() => {
-    localStorage.setItem("hb_transfers", JSON.stringify(transferHistory));
-  }, [transferHistory]);
-  useEffect(() => {
-    localStorage.setItem("hb_bonus_history", JSON.stringify(bonusHistory));
-  }, [bonusHistory]);
+    void onSyncNow?.();
+  }, [onSyncNow]);
 
   useEffect(() => {
     setAmount("");
@@ -192,6 +174,59 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
     setAccountNumber(user.phone || user.mobile || "");
     setAccountHolder(user.username || "");
   }, [activeTab, user.phone, user.mobile, user.username]);
+
+  // Authoritative server transactions take priority; optimistic entries only fill gap until synced
+  const mergedTransactions: Transaction[] = React.useMemo(() => {
+    if (syncedTransactions.length === 0) return localOptimisticTxs;
+    const serverIds = new Set(syncedTransactions.map((tx) => tx.id));
+    const serverRefs = new Set(
+      syncedTransactions
+        .map((tx) => (tx.external_ref || tx.metadata?.refId || "").trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const remainingOptimistic = localOptimisticTxs.filter((opt) => {
+      if (serverIds.has(opt.id)) return false;
+      const optRef = (opt.external_ref || opt.metadata?.refId || "").trim().toLowerCase();
+      if (optRef && serverRefs.has(optRef)) return false;
+      return true;
+    });
+    return [...remainingOptimistic, ...syncedTransactions];
+  }, [syncedTransactions, localOptimisticTxs]);
+
+  const depositHistory = React.useMemo(
+    () => mergedTransactions.filter((tx) => tx.type === "deposit"),
+    [mergedTransactions],
+  );
+  const withdrawHistory = React.useMemo(
+    () =>
+      mergedTransactions.filter(
+        (tx) => tx.type === "withdraw" || tx.type === "withdrawal",
+      ),
+    [mergedTransactions],
+  );
+  const transferHistory = React.useMemo(
+    () => mergedTransactions.filter((tx) => tx.type === "transfer"),
+    [mergedTransactions],
+  );
+  const bonusHistory = React.useMemo(() => {
+    const bonuses = mergedTransactions.filter(
+      (tx) =>
+        tx.type === "bonus" ||
+        tx.type === "referral_bonus" ||
+        tx.type === "game_reward",
+    );
+    if (bonuses.length > 0) return bonuses;
+    return [
+      {
+        id: "init_bonus",
+        type: "bonus" as const,
+        amount: APP_CONFIG.BONUS.NEW_USER_ETB,
+        status: "completed" as const,
+        created_at: new Date().toISOString(),
+        metadata: { reason: "New User Welcome Bonus (25 ETB)" },
+      },
+    ];
+  }, [mergedTransactions]);
 
   const handleVerifyRecipient = async () => {
     const trimmed = recipientUsername.trim();
@@ -233,7 +268,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
 
   const handleCopy = (num: string) => {
     navigator.clipboard.writeText(num);
-    alert(`${num} — ${t("copied")}`);
+    showWalletNotice("success", `${num} — ${t("copied")}`);
   };
 
   const isWithdrawActive = () => {
@@ -248,38 +283,50 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
   const handleTransaction = async (
     type: "deposit" | "withdraw" | "transfer",
   ) => {
+    setWalletNotice(null);
     const val = parseFloat(amount);
-    if (!val || isNaN(val)) return alert(t("required"));
+    if (!val || isNaN(val)) return showWalletNotice("error", t("required"));
 
     if (type === "deposit") {
-      if (val < 30) return alert(t("depositAmountMin"));
-      if (!refId) return alert(t("transactionId"));
+      if (val < 30) return showWalletNotice("error", t("depositAmountMin"));
+      if (!refId.trim()) return showWalletNotice("error", t("transactionId"));
     }
 
     if (type === "withdraw") {
       if (val < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB)
-        return alert(t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB }));
+        return showWalletNotice("error", t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB }));
       if (!accountNumber || !accountHolder)
-        return alert(t("required"));
+        return showWalletNotice("error", t("required"));
       if (!user.has_deposited) {
-        return alert(`${t("bonusWithdrawalRuleTitle")}: ${t("ruleStep1")} & ${t("ruleStep2")}`);
+        return showWalletNotice("error", `${t("bonusWithdrawalRuleTitle")}: ${t("ruleStep1")} & ${t("ruleStep2")}`);
       }
       if ((user.games_won_after_deposit || 0) < APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT) {
-        return alert(`${t("ruleStep2")} (${user.games_won_after_deposit || 0}/${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT})`);
+        return showWalletNotice("error", `${t("ruleStep2")} (${user.games_won_after_deposit || 0}/${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT})`);
       }
-      if (user.balance < val) return alert(t("insufficientFunds"));
+      if (user.balance < val) return showWalletNotice("error", t("insufficientFunds"));
     }
 
     if (type === "transfer") {
-      if (val < 100) return alert(t("transferSubtitle"));
+      if (val < 100) return showWalletNotice("error", t("transferSubtitle"));
       if (!recipientUsername.trim())
-        return alert(t("usernameOrPhone"));
-      if (user.balance < val * 1.05) return alert(t("insufficientFunds"));
+        return showWalletNotice("error", t("usernameOrPhone"));
+      if (user.balance < val * 1.05) return showWalletNotice("error", t("insufficientFunds"));
     }
 
     setLoading(true);
 
     try {
+      const providerName =
+        type === "deposit"
+          ? selectedMethod === "cbe"
+            ? "CBE Birr"
+            : "Telebirr"
+          : type === "withdraw"
+            ? withdrawMethod === "cbe"
+              ? "CBE Birr"
+              : "Telebirr"
+            : "Platform Wallet";
+
       const response = await fetch("/api/transactions/process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -287,25 +334,35 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
           userId: user.telegram_id,
           amount: val,
           type,
+          paymentProvider: providerName,
+          externalRef: type === "deposit" ? refId.trim() : undefined,
+          accountNumber: type === "withdraw" ? accountNumber.trim() : undefined,
+          accountHolder: type === "withdraw" ? accountHolder.trim() : undefined,
           recipientUsername: recipientUsername.trim(),
           recipientIdentifier: recipientUsername.trim(),
-          status: type === "deposit" ? "pending" : "completed"
-        })
+          status: type === "deposit" ? "pending" : "completed",
+        }),
       });
 
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Transaction failed");
 
+      const serverTxId = result.transaction?.id
+        ? String(result.transaction.id)
+        : Math.random().toString(36).slice(2, 11);
+
       if (type === "deposit") {
         const isCredited = Boolean(result.credited);
-        setDepositHistory((prev) => [
+        setLocalOptimisticTxs((prev) => [
           {
-            id: Math.random().toString(36).substr(2, 9),
+            id: serverTxId,
             type,
             amount: val,
             status: isCredited ? "completed" : "pending",
+            payment_provider: providerName,
+            external_ref: refId.trim(),
             created_at: new Date().toISOString(),
-            metadata: { method: selectedMethod, refId },
+            metadata: { method: selectedMethod, provider: providerName, refId: refId.trim() },
           },
           ...prev,
         ]);
@@ -318,44 +375,44 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                 : prev.balance + val,
             has_deposited: true,
           }));
-          alert(`${val} ${t("etb")} — ${t("done")}`);
+          showWalletNotice("success", `${val} ${t("etb")} — ${t("done")}`);
         } else {
-          alert(t("verifying"));
+          showWalletNotice("success", `${t("verifying")} (${refId.trim()})`);
         }
       } else if (type === "withdraw") {
-        const methodMap: Record<PaymentMethod, string> = {
-          telebirr: "Telebirr",
-          cbe: "CBE Birr",
-        };
-
-        setWithdrawHistory((prev) => [
+        setLocalOptimisticTxs((prev) => [
           {
-            id: Math.random().toString(36).substr(2, 9),
-            type,
+            id: serverTxId,
+            type: "withdrawal",
             amount: val,
             status: "completed",
+            payment_provider: providerName,
             created_at: new Date().toISOString(),
             metadata: {
-              bank: methodMap[withdrawMethod],
+              bank: providerName,
               accountNumber: user.phone || user.mobile,
             },
           },
           ...prev,
         ]);
-        setUser((prev) => ({ ...prev, balance: prev.balance - val }));
-        alert(t("done"));
+        setUser((prev) => ({
+          ...prev,
+          balance: typeof result.balance === "number" ? result.balance : prev.balance - val,
+        }));
+        showWalletNotice("success", t("done"));
       } else if (type === "transfer") {
         const fee = val * APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT;
         const totalDeduction = val + fee;
         const resolvedUsername = result.recipientUsername || recipientUsername.trim();
         const resolvedPhone = result.recipientPhone;
 
-        setTransferHistory((prev) => [
+        setLocalOptimisticTxs((prev) => [
           {
-            id: Math.random().toString(36).substr(2, 9),
+            id: serverTxId,
             type,
             amount: val,
             status: "completed",
+            payment_provider: "Platform Wallet",
             created_at: new Date().toISOString(),
             recipient_username: resolvedUsername,
             metadata: resolvedPhone ? { recipientPhone: resolvedPhone } : undefined,
@@ -364,16 +421,21 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
         ]);
         setUser((prev) => ({
           ...prev,
-          balance: prev.balance - totalDeduction,
+          balance:
+            typeof result.balance === "number"
+              ? result.balance
+              : prev.balance - totalDeduction,
         }));
         setVerifiedRecipient(null);
         setRecipientLookupError(null);
-        alert(`${val} ${t("etb")} -> @${resolvedUsername}`);
+        showWalletNotice("success", `${val} ${t("etb")} -> @${resolvedUsername}`);
       }
+
+      void onSyncNow?.();
     } catch (e: unknown) {
       console.error(e);
       const message = e instanceof Error ? e.message : String(e);
-      alert(message || "Transaction failed");
+      showWalletNotice("error", message || "Transaction failed");
     }
 
     setAmount("");
@@ -391,8 +453,11 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
   const typeLabelMap: Record<string, string> = {
     deposit: t("deposit"),
     withdraw: t("withdraw"),
+    withdrawal: t("withdraw"),
     transfer: t("transfer"),
     bonus: t("bonus"),
+    referral_bonus: t("bonus"),
+    game_reward: t("bonus"),
   };
 
   const renderHistory = (history: Transaction[], typeKey: string) => {
@@ -421,8 +486,13 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
         </div>
         <div className="space-y-3">
           {history.map((tx) => {
-            const isPositive = tx.type === "deposit" || tx.type === "bonus";
+            const isPositive =
+              tx.type === "deposit" ||
+              tx.type === "bonus" ||
+              tx.type === "referral_bonus" ||
+              tx.type === "game_reward";
             const isNeutral = tx.type === "transfer";
+            const isWithdraw = tx.type === "withdraw" || tx.type === "withdrawal";
             const statusColors: Record<string, string> = {
               pending: "bg-orange-500/10 text-orange-500 border-orange-500/10",
               completed:
@@ -434,13 +504,16 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
               completed: "fa-check-double",
               failed: "fa-exclamation-triangle",
             };
+            const providerLabel =
+              tx.payment_provider || tx.metadata?.provider || tx.metadata?.bank || tx.metadata?.method;
+            const refLabel = tx.external_ref || tx.metadata?.refId;
 
             return (
               <div key={tx.id} className="group relative overflow-hidden">
                 <div className="bg-[#1A1A1A] border border-hb-border/80 p-4 rounded-2xl flex items-center justify-between transition-all duration-300 hover:border-hb-gold/40 hover:bg-[#202020] active:scale-[0.99] shadow-sm">
-                  <div className="flex items-center gap-4 relative z-10">
+                  <div className="flex items-center gap-4 relative z-10 min-w-0">
                     <div
-                      className={`w-11 h-11 rounded-xl flex items-center justify-center text-[18px] shadow-sm transition-transform duration-300 group-hover:scale-110 ${
+                      className={`w-11 h-11 rounded-xl flex items-center justify-center text-[18px] shadow-sm transition-transform duration-300 group-hover:scale-110 shrink-0 ${
                         isPositive
                           ? "bg-emerald-500/10 text-emerald-500"
                           : isNeutral
@@ -452,18 +525,20 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                         className={`fas ${
                           tx.type === "deposit"
                             ? "fa-arrow-trend-up"
-                            : tx.type === "withdraw"
+                            : isWithdraw
                               ? "fa-arrow-trend-down"
-                              : tx.type === "bonus"
+                              : isPositive
                                 ? "fa-gift"
                                 : "fa-right-left"
                         }`}
                       ></i>
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2 mb-0.5">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                         <span className="text-[14px] font-bold text-white tracking-tight">
-                          {tx.type === "bonus"
+                          {tx.type === "bonus" ||
+                          tx.type === "referral_bonus" ||
+                          tx.type === "game_reward"
                             ? tx.metadata?.reason || t("bonus")
                             : typeLabelMap[tx.type] || tx.type}
                         </span>
@@ -473,10 +548,14 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                           <i
                             className={`fas ${statusIcons[tx.status] || statusIcons.pending} text-[7px]`}
                           ></i>
-                          {tx.status === "completed" ? t("done") : tx.status}
+                          {tx.status === "completed"
+                            ? t("done")
+                            : tx.status === "failed"
+                              ? t("failedStatus")
+                              : t("pendingStatus")}
                         </span>
                       </div>
-                      <div className="text-[11px] text-hb-muted font-medium flex items-center gap-1.5">
+                      <div className="text-[11px] text-hb-muted font-medium flex items-center gap-1.5 flex-wrap">
                         <span className="opacity-80">
                           {new Date(tx.created_at).toLocaleDateString(
                             undefined,
@@ -490,6 +569,14 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                             { hour: "2-digit", minute: "2-digit" },
                           )}
                         </span>
+                        {providerLabel && (
+                          <>
+                            <span className="w-1 h-1 rounded-full bg-hb-border"></span>
+                            <span className="text-hb-gold/80 font-bold uppercase text-[10px]">
+                              {providerLabel}
+                            </span>
+                          </>
+                        )}
                         {tx.recipient_username && (
                           <>
                             <span className="w-1 h-1 rounded-full bg-hb-border"></span>
@@ -499,6 +586,16 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                           </>
                         )}
                       </div>
+                      {refLabel && (
+                        <div className="text-[9px] text-hb-muted/70 mt-0.5 font-mono truncate">
+                          Ref: {refLabel}
+                        </div>
+                      )}
+                      {tx.reconciliation_note && (
+                        <div className="text-[10px] text-hb-gold/90 mt-1 font-semibold">
+                          {t("adminNotePrefix")}: {tx.reconciliation_note}
+                        </div>
+                      )}
                       {tx.type === "transfer" && tx.metadata?.recipientPhone && (
                         <div className="text-[9px] text-hb-muted/60 mt-0.5 font-mono">
                           {t("verified")}: {tx.metadata.recipientPhone}
@@ -506,7 +603,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                       )}
                     </div>
                   </div>
-                  <div className="text-right relative z-10">
+                  <div className="text-right relative z-10 shrink-0 pl-2">
                     <div
                       className={`text-[17px] font-black tracking-tight ${isPositive ? "text-emerald-500" : "text-white"}`}
                     >
@@ -576,7 +673,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
         );
       })()}
 
-      <div className="bg-gradient-to-br from-[#1A1A1A] to-black border border-hb-border p-8 rounded-[24px] text-white mb-8 shadow-xl relative overflow-hidden">
+      <div className="bg-gradient-to-br from-[#1A1A1A] to-black border border-hb-border p-8 rounded-[24px] text-white mb-6 shadow-xl relative overflow-hidden">
         <div className="relative z-10">
           <p className="text-[11px] font-bold uppercase opacity-60 mb-1.5 tracking-widest text-hb-muted">
             {t("availableBalance")}
@@ -587,7 +684,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
               {t("etb")}
             </span>
           </h2>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <div className="px-3 py-1 bg-hb-gold/10 rounded-lg text-[10px] font-bold uppercase border border-hb-gold/20 text-hb-gold">
               {t("securedVault")}
             </div>
@@ -598,6 +695,25 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
         </div>
         <i className="fas fa-wallet absolute -right-6 -bottom-6 text-hb-gold/10 text-[9rem] -rotate-12"></i>
       </div>
+
+      {walletNotice && (
+        <div
+          className={`mb-5 px-4 py-3 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
+            walletNotice.type === "success"
+              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+              : "bg-red-500/10 border-red-500/30 text-red-400"
+          }`}
+        >
+          <span>{walletNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setWalletNotice(null)}
+            className="opacity-70 hover:opacity-100 px-1"
+          >
+            <i className="fas fa-times"></i>
+          </button>
+        </div>
+      )}
 
       <div className="flex bg-hb-surface border border-hb-border p-1.5 rounded-2xl mb-8 overflow-x-auto gap-1 no-scrollbar">
         {(["deposit", "withdraw", "transfer", "bonus"] as const).map((tab) => (
@@ -841,18 +957,21 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                   <input
                     type="text"
                     value={user.phone || user.mobile || ""}
+                    placeholder={t("notSetTapToAdd")}
                     readOnly
                     className="w-full input-human opacity-70 bg-white/5 border-dashed cursor-not-allowed"
                   />
                   <div className="absolute right-4 top-1/2 -translate-y-1/2 flex items-center gap-1.5 bg-hb-gold/10 px-2 py-1 rounded-md border border-hb-gold/20">
                     <i className="fas fa-lock text-hb-gold text-[10px]"></i>
                     <span className="text-[9px] font-black text-hb-gold uppercase tracking-widest">
-                      {t("verified")}
+                      {user.phone || user.mobile ? t("verified") : t("required")}
                     </span>
                   </div>
                 </div>
                 <p className="text-[9px] text-hb-muted/60 mt-1 ml-1 uppercase font-bold tracking-widest italic">
-                  {t("withdrawRegisteredOnly")}
+                  {user.phone || user.mobile
+                    ? t("withdrawRegisteredOnly")
+                    : t("addPhoneInProfileHint")}
                 </p>
               </div>
 
@@ -1150,7 +1269,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                       });
                       const data = await res.json();
                       if (!res.ok) {
-                        alert(data.error || "Could not apply invitation code");
+                        showWalletNotice("error", data.error || "Could not apply invitation code");
                         return;
                       }
                       setUser((prev) => ({
@@ -1162,7 +1281,7 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                               APP_CONFIG.BONUS.INVITE_BONUS_ETB,
                         referrer_id: data.referrer_id,
                       }));
-                      setBonusHistory((prev) => [
+                      setLocalOptimisticTxs((prev) => [
                         {
                           id: `invite_${Date.now()}`,
                           type: "bonus",
@@ -1176,9 +1295,10 @@ const WalletView: React.FC<WalletViewProps> = ({ user, setUser, lang }) => {
                         ...prev,
                       ]);
                       setInviteCodeInput("");
-                      alert(`+${APP_CONFIG.BONUS.INVITE_BONUS_ETB} ${t("etb")}!`);
+                      showWalletNotice("success", `+${APP_CONFIG.BONUS.INVITE_BONUS_ETB} ${t("etb")}!`);
+                      void onSyncNow?.();
                     } catch {
-                      alert("Failed to apply invitation code.");
+                      showWalletNotice("error", "Failed to apply invitation code.");
                     } finally {
                       setApplyingInvite(false);
                     }

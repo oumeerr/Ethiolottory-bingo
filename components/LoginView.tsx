@@ -2,9 +2,8 @@ import React, { useState, useEffect, useRef } from "react";
 import { supabase } from "../services/supabaseClient";
 import { Language, SupabaseProfile } from "../types";
 import { APP_CONFIG } from "../config";
-import { generateFiveDigitId } from "../lib/utils";
 import { createTranslator, LANGUAGE_META } from "../services/i18n";
-import { Eye, EyeOff, Hash, Phone, Lock, ShieldCheck, ArrowRight, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
+import { Eye, EyeOff, Hash, Mail, Phone, Lock, ShieldCheck, ArrowRight, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
 
 interface LoginViewProps {
   lang: Language;
@@ -25,6 +24,7 @@ const LoginView: React.FC<LoginViewProps> = ({
   const langOptions = [Language.ENGLISH, Language.AMHARIC, Language.OROMOO];
 
   const [mode, setMode] = useState<AuthMode>("login");
+  const [regMethod, setRegMethod] = useState<"phone" | "email">("phone");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -32,6 +32,7 @@ const LoginView: React.FC<LoginViewProps> = ({
 
   // Form Fields
   const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -40,6 +41,16 @@ const LoginView: React.FC<LoginViewProps> = ({
   const [referralCode, setReferralCode] = useState(() => {
     return localStorage.getItem("hb_referral_code") || "";
   });
+
+  const handlePhoneDigitsChange = (raw: string) => {
+    let digits = raw.replace(/\D/g, "");
+    if (digits.startsWith("251") && digits.length > 9) {
+      digits = digits.slice(3);
+    } else if (digits.startsWith("0") && digits.length > 9) {
+      digits = digits.slice(1);
+    }
+    setPhone(digits.slice(0, 9));
+  };
 
   // OTP Timer
   const [timeLeft, setTimeLeft] = useState(180);
@@ -85,36 +96,16 @@ const LoginView: React.FC<LoginViewProps> = ({
     setSuccess(null);
 
     try {
-      let profileData: SupabaseProfile | null = null;
-
-      if (supabase) {
-        const { data, error: fetchError } = await supabase
-          .from("profiles")
-          .select("*")
-          .or(`phone.eq.${identifier},username.eq.${identifier}`)
-          .maybeSingle();
-
-        if (fetchError || !data) {
-          throw new Error("User not found or incorrect information");
-        }
-
-        if (data.password !== password) {
-          throw new Error("Incorrect password. Please try again.");
-        }
-
-        profileData = data as SupabaseProfile;
-      } else {
-        const res = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ identifier, password }),
-        });
-        const result = await res.json();
-        if (!res.ok) {
-          throw new Error(result.error || "User not found or incorrect information");
-        }
-        profileData = result.profile as SupabaseProfile;
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier, password }),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        throw new Error(result.error || "User not found or incorrect information");
       }
+      const profileData = result.profile as SupabaseProfile;
 
       setSuccess(t("loginSuccessMsg"));
       setTimeout(() => onLogin(profileData || undefined), 800);
@@ -133,12 +124,7 @@ const LoginView: React.FC<LoginViewProps> = ({
     e.preventDefault();
     setLoading(true);
     setError(null);
-
-    if (password !== confirmPassword) {
-      setError(t("passwordsMismatch"));
-      setLoading(false);
-      return;
-    }
+    setSuccess(null);
 
     if (password.length < 6) {
       setError(t("passwordMinLength"));
@@ -146,44 +132,56 @@ const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
 
+    const cleanEmail = email.trim().toLowerCase();
+    const hasValidPhone = /^[79]\d{8}$/.test(phone);
+    const hasValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
+
+    if (regMethod === "phone" && !hasValidPhone) {
+      setError(t("providePhoneOrEmailError"));
+      setLoading(false);
+      return;
+    }
+
+    if (regMethod === "email" && !hasValidEmail) {
+      setError(t("providePhoneOrEmailError"));
+      setLoading(false);
+      return;
+    }
+
+    if (regMethod === "email" && phone.length > 0 && !hasValidPhone) {
+      setError(t("providePhoneOrEmailError"));
+      setLoading(false);
+      return;
+    }
+
     try {
-      const phoneIdentifier = "+251" + phone;
+      const phonePayload = hasValidPhone ? `+251${phone}` : undefined;
+      const emailPayload = regMethod === "email" ? cleanEmail : undefined;
 
-      if (supabase) {
-        const { data: existing } = await supabase
-          .from("profiles")
-          .select("id")
-          .or(`phone.eq.${phoneIdentifier},username.eq.${username}`)
-          .maybeSingle();
-
-        if (existing) {
-          throw new Error("Phone or Username already registered");
-        }
-      } else {
-        const checkRes = await fetch("/api/auth/check-user", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ phone: phoneIdentifier, username }),
-        });
-        const checkData = await checkRes.json();
-        if (!checkRes.ok || checkData.exists) {
-          throw new Error(checkData.error || "Phone or Username already registered");
-        }
-      }
-
-      const otpRes = await fetch("/api/auth/send-otp", {
+      const regRes = await fetch("/api/auth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ identifier: phoneIdentifier }),
+        body: JSON.stringify({
+          username: username.trim() || undefined,
+          phone: phonePayload,
+          email: emailPayload,
+          password,
+          referralCode: referralCode.trim() || undefined,
+        }),
       });
-      const otpData = await otpRes.json().catch(() => ({}));
+      const regData = await regRes.json();
+      if (!regRes.ok) {
+        throw new Error(regData.error || "Registration failed");
+      }
 
+      const profileData = regData.profile as SupabaseProfile;
+      const assignedId = profileData?.referral_id || String(profileData?.telegram_id || "");
       setSuccess(
-        otpData.devOtp
-          ? `OTP: ${otpData.devOtp}`
-          : t("enterOtpSubtitle")
+        assignedId
+          ? t("accountCreatedSuccess", { id: assignedId })
+          : t("loginSuccessMsg")
       );
-      setMode("otp");
+      setTimeout(() => onLogin(profileData || undefined), 700);
     } catch (err: unknown) {
       if (err instanceof Error) {
         setError(err.message);
@@ -202,26 +200,14 @@ const LoginView: React.FC<LoginViewProps> = ({
     setSuccess(null);
 
     try {
-      if (supabase) {
-        const { data: existing } = await supabase
-          .from("profiles")
-          .select("id, phone")
-          .or(`phone.eq.${identifier},username.eq.${identifier}`)
-          .maybeSingle();
-
-        if (!existing) {
-          throw new Error("No account matched these credentials");
-        }
-      } else {
-        const checkRes = await fetch("/api/auth/check-user", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ identifier }),
-        });
-        const checkData = await checkRes.json();
-        if (!checkRes.ok || !checkData.exists) {
-          throw new Error("No account matched these credentials");
-        }
+      const checkRes = await fetch("/api/auth/check-user", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier }),
+      });
+      const checkData = await checkRes.json();
+      if (!checkRes.ok || !checkData.exists) {
+        throw new Error("No account matched these credentials");
       }
 
       const otpRes = await fetch("/api/auth/send-otp", {
@@ -260,22 +246,13 @@ const LoginView: React.FC<LoginViewProps> = ({
     }
 
     try {
-      if (supabase) {
-        const { error: updateError } = await supabase
-          .from("profiles")
-          .update({ password })
-          .or(`phone.eq.${identifier},username.eq.${identifier}`);
-
-        if (updateError) throw updateError;
-      } else {
-        const res = await fetch("/api/auth/reset-password", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ identifier, password }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not update password.");
-      }
+      const res = await fetch("/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not update password.");
 
       setSuccess(t("loginSuccessMsg"));
       setTimeout(() => {
@@ -314,68 +291,19 @@ const LoginView: React.FC<LoginViewProps> = ({
         setMode("new_password");
         setSuccess(t("verified"));
       } else {
-        let profileData: SupabaseProfile | null = null;
-
-        if (supabase) {
-          const fiveDigitId = generateFiveDigitId();
-          const cleanRef = referralCode.trim();
-          let validReferrerId: number | null = null;
-
-          if (/^\d{5}$/.test(cleanRef)) {
-            const { data: refProfile } = await supabase
-              .from("profiles")
-              .select("telegram_id")
-              .eq("telegram_id", Number(cleanRef))
-              .maybeSingle();
-            if (refProfile) {
-              validReferrerId = Number(refProfile.telegram_id);
-            }
-          }
-
-          const { data, error: insertError } = await supabase
-            .from("profiles")
-            .insert([
-              {
-                username,
-                phone: "+251" + phone,
-                password,
-                balance: APP_CONFIG.BONUS.NEW_USER_ETB,
-                bonus_balance: validReferrerId ? APP_CONFIG.BONUS.INVITE_BONUS_ETB : 0.0,
-                telegram_id: fiveDigitId,
-                referrer_id: validReferrerId,
-              },
-            ])
-            .select()
-            .single();
-
-          if (insertError) throw insertError;
-
-          if (validReferrerId) {
-            await supabase.rpc("add_bonus_to_referrer", {
-              r_id: validReferrerId,
-              amount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
-            });
-          }
-
-          profileData = {
-            ...(data as SupabaseProfile),
-            referral_id: String(fiveDigitId),
-          };
-        } else {
-          const regRes = await fetch("/api/auth/register", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              username,
-              phone: "+251" + phone,
-              password,
-              referralCode: referralCode.trim(),
-            }),
-          });
-          const regData = await regRes.json();
-          if (!regRes.ok) throw new Error(regData.error || "Registration failed");
-          profileData = regData.profile as SupabaseProfile;
-        }
+        const regRes = await fetch("/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username,
+            phone: "+251" + phone,
+            password,
+            referralCode: referralCode.trim(),
+          }),
+        });
+        const regData = await regRes.json();
+        if (!regRes.ok) throw new Error(regData.error || "Registration failed");
+        const profileData = regData.profile as SupabaseProfile;
 
         const assignedId = profileData?.referral_id || String(profileData?.telegram_id || "");
         setSuccess(
@@ -430,20 +358,17 @@ const LoginView: React.FC<LoginViewProps> = ({
         </div>
 
         <div className="relative mb-6 flex flex-col items-center">
-          <div className="w-20 h-20 relative flex items-center justify-center bg-orange-600/20 border-2 border-orange-500/30 rounded-2xl shadow-xl">
-            <div className="flex font-black text-3xl italic tracking-tighter">
-              <span className="text-green-500">E</span>
-              <span className="text-yellow-400">L</span>
-              <span className="text-red-500">B</span>
-            </div>
+          <div className="w-20 h-20 relative flex items-center justify-center bg-sky-500/10 border border-sky-400/25 rounded-2xl p-2 shadow-[0_8px_24px_rgba(56,189,248,0.18)]">
+            <img
+              src="/assets/ethiolottory-logo.png"
+              alt={t("brandFullName")}
+              className="w-full h-full object-contain drop-shadow-[0_4px_12px_rgba(56,189,248,0.28)]"
+            />
           </div>
 
-          <h1 className="mt-4 font-black italic tracking-tighter uppercase drop-shadow-lg flex flex-col items-center leading-none">
-            <div className="text-xl">
-              <span className="text-green-500">ETHIO</span>
-              <span className="text-yellow-400">LOTTORY</span>
-            </div>
-            <span className="text-red-500 text-2xl">BINGO</span>
+          <h1 className="mt-4 font-black italic tracking-tighter uppercase drop-shadow-[0_2px_12px_rgba(56,189,248,0.35)] flex flex-col items-center leading-tight">
+            <span className="text-xl text-sky-400">{t("brandPrimary")}</span>
+            <span className="text-2xl text-sky-300">{t("brandSecondary")}</span>
           </h1>
           <p className="text-hb-muted text-[10px] font-black uppercase tracking-[0.3em] opacity-60 mt-1">
             {t("officialLotteryGame")}
@@ -501,7 +426,7 @@ const LoginView: React.FC<LoginViewProps> = ({
               <>
                 <div className="space-y-1.5 text-left">
                   <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                    {t("phoneOrUsername")}
+                    {t("phoneEmailOrUsername")}
                   </label>
                   <div className="relative group">
                     <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-muted group-focus-within:text-hb-gold transition-colors">
@@ -512,7 +437,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                       required
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder={t("enterMobileOrUsername")}
+                      placeholder={t("enterPhoneEmailOrUsername")}
                       className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-12 pr-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
                     />
                   </div>
@@ -568,52 +493,117 @@ const LoginView: React.FC<LoginViewProps> = ({
                   </span>
                 </div>
 
-                <div className="space-y-1.5 text-left">
-                  <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                    {t("phoneNumberPrefixLabel")}
-                  </label>
-                  <div className="relative group">
-                    <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
-                      +251
-                    </div>
-                    <input
-                      type="tel"
-                      required
-                      maxLength={9}
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value.replace(/\D/g, ""))}
-                      placeholder="912345678"
-                      className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
-                    />
-                  </div>
+                {/* Phone OR Email Toggle */}
+                <div className="grid grid-cols-2 gap-1.5 bg-[#0d1b2a]/70 p-1 rounded-2xl border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => { setRegMethod("phone"); setError(null); }}
+                    className={`py-2.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                      regMethod === "phone"
+                        ? "bg-hb-gold text-hb-blueblack shadow"
+                        : "text-hb-muted hover:text-white"
+                    }`}
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    {t("registerWithPhone")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setRegMethod("email"); setError(null); }}
+                    className={`py-2.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                      regMethod === "email"
+                        ? "bg-hb-gold text-hb-blueblack shadow"
+                        : "text-hb-muted hover:text-white"
+                    }`}
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    {t("registerWithEmail")}
+                  </button>
                 </div>
 
-                <div className="space-y-1.5 text-left">
-                  <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                    {t("username")}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="User123"
-                    className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl px-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 outline-none"
-                  />
-                </div>
+                {regMethod === "phone" ? (
+                  <div className="space-y-1.5 text-left">
+                    <div className="flex items-center justify-between px-1">
+                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest">
+                        {t("phoneNumberPrefixLabel")}
+                      </label>
+                      <span className="text-[9px] font-bold text-emerald-400">
+                        {t("savedToAccountNotice")}
+                      </span>
+                    </div>
+                    <div className="relative group">
+                      <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
+                        +251
+                      </div>
+                      <input
+                        type="tel"
+                        required
+                        maxLength={13}
+                        value={phone}
+                        onChange={(e) => handlePhoneDigitsChange(e.target.value)}
+                        placeholder="912345678"
+                        className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1.5 text-left">
+                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
+                        {t("emailAddressLabel")}
+                      </label>
+                      <div className="relative group">
+                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-muted group-focus-within:text-hb-gold transition-colors">
+                          <Mail className="w-4 h-4" />
+                        </div>
+                        <input
+                          type="email"
+                          required
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder={t("emailPlaceholder")}
+                          className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-12 pr-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 text-left">
+                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
+                        {t("optionalPhoneSaveLabel")}
+                      </label>
+                      <div className="relative group">
+                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
+                          +251
+                        </div>
+                        <input
+                          type="tel"
+                          maxLength={13}
+                          value={phone}
+                          onChange={(e) => handlePhoneDigitsChange(e.target.value)}
+                          placeholder="912345678"
+                          className="w-full h-12 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 <div className="space-y-1.5 text-left">
                   <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
                     {t("createPasswordLabel")}
                   </label>
                   <div className="relative group">
+                    <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-muted group-focus-within:text-hb-gold transition-colors">
+                      <Lock className="w-4 h-4" />
+                    </div>
                     <input
                       type={showPassword ? "text" : "password"}
                       required
+                      minLength={6}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="••••••"
-                      className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl px-4 pr-12 text-sm font-mono tracking-widest text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 outline-none"
+                      className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-12 pr-12 text-sm font-mono tracking-widest text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 outline-none"
                     />
                     <button
                       type="button"
@@ -627,15 +617,14 @@ const LoginView: React.FC<LoginViewProps> = ({
 
                 <div className="space-y-1.5 text-left">
                   <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                    {t("confirmPasswordLabel")}
+                    {t("optionalUsernameLabel")}
                   </label>
                   <input
-                    type={showPassword ? "text" : "password"}
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder={t("repeatPasswordPlaceholder")}
-                    className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl px-4 text-sm font-mono tracking-widest text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 outline-none"
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder={t("optionalUsernamePlaceholder")}
+                    className="w-full h-12 bg-[#0d1b2a] border border-white/10 rounded-2xl px-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 outline-none"
                   />
                 </div>
 
@@ -758,7 +747,7 @@ const LoginView: React.FC<LoginViewProps> = ({
               ) : mode === "login" ? (
                 <ArrowRight className="w-5 h-5" />
               ) : mode === "register" ? (
-                <Phone className="w-5 h-5" />
+                <CheckCircle2 className="w-5 h-5" />
               ) : mode === "forgot" ? (
                 <RefreshCw className="w-5 h-5" />
               ) : mode === "new_password" ? (
@@ -771,7 +760,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                 : mode === "login"
                   ? t("enterTheGame")
                   : mode === "register"
-                    ? t("getOtpCode")
+                    ? t("createAccount")
                     : mode === "forgot"
                       ? t("sendRecoveryCode")
                       : mode === "new_password"
@@ -866,6 +855,13 @@ const LoginView: React.FC<LoginViewProps> = ({
           <br />
           {t("termsFooterLine2")}
         </p>
+        <a
+          href="/admin"
+          className="mt-3 inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-hb-muted/60 hover:text-hb-gold transition-colors"
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          {t("adminPortal")}
+        </a>
       </div>
     </div>
   );

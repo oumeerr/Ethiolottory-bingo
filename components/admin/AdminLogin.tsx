@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from "react";
-import { Shield, Lock, Mail, Eye, EyeOff, ArrowRight, AlertCircle, ArrowLeft } from "lucide-react";
+import { Shield, Lock, Mail, Eye, EyeOff, ArrowRight, AlertCircle, ArrowLeft, KeyRound } from "lucide-react";
 import { supabase } from "../../services/supabaseClient";
 import {
+  AdminApiError,
+  adminClaimFirstRun,
   adminLoginWithCredentials,
   adminLoginWithSupabaseToken,
   getAdminAuthStatus,
@@ -15,17 +17,25 @@ interface AdminLoginProps {
 const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [setupMode, setSetupMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [authModeInfo, setAuthModeInfo] = useState<{
     dataMode: AdminDataMode;
     supabaseConfigured: boolean;
+    needsSetup: boolean;
   } | null>(null);
 
   useEffect(() => {
     getAdminAuthStatus()
-      .then((info) => setAuthModeInfo(info))
+      .then((info) => {
+        setAuthModeInfo(info);
+        if (info.needsSetup) {
+          setSetupMode(true);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -35,9 +45,23 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
     setError(null);
 
     try {
-      const result = await adminLoginWithCredentials(email.trim(), password);
-      onSuccess(result.admin, result.dataMode);
+      if (setupMode) {
+        if (password.length < 6) {
+          throw new Error("Password must be at least 6 characters.");
+        }
+        if (password !== confirmPassword) {
+          throw new Error("Passwords do not match.");
+        }
+        const result = await adminClaimFirstRun(email.trim(), password);
+        onSuccess(result.admin, result.dataMode);
+      } else {
+        const result = await adminLoginWithCredentials(email.trim(), password);
+        onSuccess(result.admin, result.dataMode);
+      }
     } catch (err) {
+      if (err instanceof AdminApiError && err.needsSetup) {
+        setSetupMode(true);
+      }
       setError(err instanceof Error ? err.message : "Failed to verify admin session.");
     } finally {
       setLoading(false);
@@ -71,17 +95,15 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
       <div className="w-full max-w-md">
         {/* Branding Header */}
         <div className="flex flex-col items-center text-center mb-8">
-          <div className="w-14 h-14 rounded-2xl bg-[#111E33] border border-yellow-400/40 flex items-center justify-center mb-4 shadow-lg">
-            <div className="flex font-black text-xl italic tracking-tighter">
-              <span className="text-green-500">E</span>
-              <span className="text-yellow-400">L</span>
-              <span className="text-red-500">B</span>
-            </div>
+          <div className="w-16 h-16 rounded-2xl bg-sky-500/10 border border-sky-400/30 p-2 flex items-center justify-center mb-4 shadow-lg">
+            <img
+              src="/assets/ethiolottory-logo.png"
+              alt="ETHIOLOTTORY BINGO"
+              className="w-full h-full object-contain"
+            />
           </div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-white">
-            <span className="text-green-500">ETHIO</span>
-            <span className="text-yellow-400">LOTTORY</span>{" "}
-            <span className="text-red-500">BINGO</span>
+          <h1 className="text-2xl font-extrabold tracking-tight text-sky-400">
+            ETHIOLOTTORY <span className="text-sky-300">BINGO</span>
           </h1>
           <p className="text-xs font-medium text-slate-400 mt-1.5 flex items-center gap-1.5">
             <Shield className="w-3.5 h-3.5 text-yellow-400" />
@@ -89,12 +111,30 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
           </p>
         </div>
 
-        {/* White Card Login Form */}
+        {/* White Card Login / First-Run Setup Form */}
         <div className="bg-white text-slate-900 rounded-2xl border border-slate-200 p-7 sm:p-8 shadow-2xl">
           <div className="mb-6">
-            <h2 className="text-xl font-bold text-slate-900">Administrator Sign In</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xl font-bold text-slate-900">
+                {setupMode ? "First-Run Admin Setup" : "Administrator Sign In"}
+              </h2>
+              {authModeInfo?.needsSetup && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSetupMode((prev) => !prev);
+                    setError(null);
+                  }}
+                  className="text-xs font-semibold text-slate-600 hover:text-slate-900 underline"
+                >
+                  {setupMode ? "Sign In Instead" : "Set Password"}
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500 mt-1">
-              Every session is verified on the server against role-based permissions.
+              {setupMode
+                ? "Set your Super Admin password once to initialize and lock the Admin Portal."
+                : "Every session is verified on the server against role-based permissions."}
             </p>
           </div>
 
@@ -121,7 +161,7 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@ethiolottorybingo.com"
+                  placeholder="oumerguye09@gmail.com"
                   className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900 focus:ring-2 focus:ring-yellow-400/50"
                 />
               </div>
@@ -132,7 +172,7 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
                 htmlFor="admin-password"
                 className="block text-xs font-semibold text-slate-700 mb-1.5"
               >
-                Password
+                {setupMode ? "Choose Admin Password (6+ chars)" : "Password"}
               </label>
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -140,6 +180,7 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
                   id="admin-password"
                   type={showPassword ? "text" : "password"}
                   required
+                  minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
@@ -156,17 +197,49 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
               </div>
             </div>
 
+            {setupMode && (
+              <div>
+                <label
+                  htmlFor="admin-confirm-password"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Confirm Admin Password
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="admin-confirm-password"
+                    type={showPassword ? "text" : "password"}
+                    required
+                    minLength={6}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900 focus:ring-2 focus:ring-yellow-400/50"
+                  />
+                </div>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={loading}
               className="w-full h-11 bg-[#FACC15] hover:bg-yellow-400 text-[#0A1628] font-bold text-sm rounded-xl transition-colors flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
             >
-              <span>{loading ? "Verifying credentials..." : "Sign In to Admin Portal"}</span>
+              <span>
+                {loading
+                  ? setupMode
+                    ? "Setting up Admin Portal..."
+                    : "Verifying credentials..."
+                  : setupMode
+                    ? "Claim Super Admin & Sign In"
+                    : "Sign In to Admin Portal"}
+              </span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
 
-          {supabase && authModeInfo?.supabaseConfigured && (
+          {!setupMode && supabase && authModeInfo?.supabaseConfigured && (
             <div className="mt-4 pt-4 border-t border-slate-200">
               <button
                 type="button"
@@ -180,23 +253,11 @@ const AdminLogin: React.FC<AdminLoginProps> = ({ onSuccess }) => {
           )}
 
           {authModeInfo && !authModeInfo.supabaseConfigured && (
-            <div className="mt-5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1.5">
-              <div className="font-bold">Local Fallback Mode (Supabase Service Key Unset)</div>
+            <div className="mt-5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+              <div className="font-bold">Local Preview Mode</div>
               <p className="text-[11px] leading-relaxed text-amber-800">
-                Running with in-memory demo records until <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> is added. Default local admin:{" "}
-                <span className="font-mono font-semibold">admin@ethiolottorybingo.com</span> /{" "}
-                <span className="font-mono font-semibold">Admin@Ethio2026!</span>
+                Running with in-memory data until <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> is configured. Set <code className="font-mono">ADMIN_BOOTSTRAP_PASSWORD</code> in Secrets or claim your password above.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setEmail("admin@ethiolottorybingo.com");
-                  setPassword("Admin@Ethio2026!");
-                }}
-                className="text-[11px] font-bold text-slate-900 underline hover:text-amber-950"
-              >
-                Fill local demo credentials
-              </button>
             </div>
           )}
         </div>

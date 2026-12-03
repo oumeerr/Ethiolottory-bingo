@@ -1,6 +1,7 @@
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import cors from "cors";
+import crypto from "crypto";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createClient } from "@supabase/supabase-js";
@@ -17,6 +18,7 @@ import {
   getVonageConfig,
   hashRecipient,
   maskRecipient,
+  sendVonageSms,
   startVonageVerify,
 } from "./server/vonageService";
 import { registerAdminRoutes } from "./server/adminRoutes";
@@ -47,6 +49,7 @@ interface LocalProfile {
   telegram_id: number;
   username: string;
   phone: string;
+  email?: string;
   password?: string;
   balance: number;
   bonus_balance: number;
@@ -352,6 +355,122 @@ const getPhoneVariants = (raw: string): string[] => {
   return Array.from(variants);
 };
 
+const normalizeEthiopianPhone = (raw?: string): string => {
+  const cleaned = (raw || "").trim().replace(/[\s\-()]/g, "");
+  if (!cleaned) return "";
+  if (/^\+251[79]\d{8}$/.test(cleaned)) return cleaned;
+  if (/^251[79]\d{8}$/.test(cleaned)) return `+${cleaned}`;
+  if (/^0[79]\d{8}$/.test(cleaned)) return `+251${cleaned.slice(1)}`;
+  if (/^[79]\d{8}$/.test(cleaned)) return `+251${cleaned}`;
+  return "";
+};
+
+const isValidEmail = (raw?: string): boolean => {
+  const trimmed = (raw || "").trim();
+  return trimmed.length <= 150 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+};
+
+const hashUserPassword = (password: string): string => {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+};
+
+const verifyUserPassword = (stored: string | null | undefined, supplied: string): boolean => {
+  if (!stored || !supplied) return false;
+  if (stored.startsWith("scrypt$")) {
+    const parts = stored.split("$");
+    if (parts.length !== 3) return false;
+    const [, salt, storedHex] = parts;
+    try {
+      const derivedBuf = crypto.scryptSync(supplied, salt, 64);
+      const storedBuf = Buffer.from(storedHex, "hex");
+      if (derivedBuf.length !== storedBuf.length) return false;
+      return crypto.timingSafeEqual(derivedBuf, storedBuf);
+    } catch {
+      return false;
+    }
+  }
+  const a = Buffer.from(stored, "utf8");
+  const b = Buffer.from(supplied, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
+const findSupabaseProfileByIdentifier = async (
+  rawIdentifier: string
+): Promise<Record<string, unknown> | null> => {
+  if (!supabase) return null;
+  const cleanId = rawIdentifier.trim();
+  if (!cleanId) return null;
+
+  const phoneVariants = getPhoneVariants(cleanId);
+  if (phoneVariants.length > 0) {
+    const { data } = await supabase
+      .from("profiles")
+      .select("*")
+      .in("phone", phoneVariants)
+      .limit(1)
+      .maybeSingle();
+    if (data) return data as Record<string, unknown>;
+  }
+
+  if (isValidEmail(cleanId)) {
+    const { data } = await supabase
+      .from("profiles")
+      .select("*")
+      .eq("email", cleanId.toLowerCase())
+      .limit(1)
+      .maybeSingle();
+    if (data) return data as Record<string, unknown>;
+  }
+
+  const { data: byUsername } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("username", cleanId)
+    .limit(1)
+    .maybeSingle();
+  return (byUsername as Record<string, unknown> | null) || null;
+};
+
+const syncUserContactPhone = async (userId: number, normalizedPhone: string): Promise<void> => {
+  if (!supabase || !normalizedPhone) return;
+  try {
+    const { data: existing } = await supabase
+      .from("user_contacts")
+      .select("id")
+      .eq("user_id", userId)
+      .limit(1)
+      .maybeSingle();
+
+    if (existing?.id) {
+      await supabase
+        .from("user_contacts")
+        .update({ phone_number: normalizedPhone })
+        .eq("id", existing.id);
+    } else {
+      await supabase
+        .from("user_contacts")
+        .insert([{ user_id: userId, phone_number: normalizedPhone }]);
+    }
+  } catch (err) {
+    console.error("Non-blocking user_contacts sync error:", err);
+  }
+};
+
+const findLocalProfileByIdentifier = (rawIdentifier: string): LocalProfile | undefined => {
+  const cleanId = rawIdentifier.trim();
+  if (!cleanId) return undefined;
+  const phoneVariants = getPhoneVariants(cleanId);
+  const lowerEmail = cleanId.toLowerCase();
+  return localProfiles.find((p) => {
+    if (phoneVariants.length > 0 && phoneVariants.includes(p.phone)) return true;
+    if (p.email && p.email.toLowerCase() === lowerEmail) return true;
+    return p.username === cleanId;
+  });
+};
+
 const maskPhone = (phone: string): string => {
   if (!phone) return "";
   if (phone.length <= 6) return phone;
@@ -469,7 +588,37 @@ const resolveRecipient = async (rawIdentifier: string): Promise<ResolvedRecipien
 
 const createApp = async () => {
   const app = express();
-  app.use(cors());
+  app.set("trust proxy", 1);
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        try {
+          const parsed = new URL(origin);
+          if (
+            parsed.hostname === "localhost" ||
+            parsed.hostname === "127.0.0.1" ||
+            parsed.hostname.endsWith(".run.app") ||
+            parsed.hostname.endsWith(".vercel.app") ||
+            parsed.hostname.endsWith(".netlify.app")
+          ) {
+            return callback(null, true);
+          }
+          const customAllowed = (process.env.ALLOWED_ORIGIN || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (customAllowed.includes(origin)) {
+            return callback(null, true);
+          }
+        } catch {
+          // Invalid origin URL
+        }
+        return callback(null, false);
+      },
+      credentials: true,
+    }),
+  );
   app.use(express.json());
 
   const roundTimer = setInterval(advanceRounds, 1000);
@@ -486,33 +635,72 @@ const createApp = async () => {
     });
   });
 
-  // Auth: Check if user exists
+  // Auth: Check if user exists (Phone, Email, or Username)
   app.post("/api/auth/check-user", async (req: Request, res: Response) => {
     try {
-      const { phone, username, identifier } = req.body as {
+      const { phone, email, username, identifier } = req.body as {
         phone?: string;
+        email?: string;
         username?: string;
         identifier?: string;
       };
 
+      const rawId = (identifier || "").trim();
+      const normalizedPhone = normalizeEthiopianPhone(phone);
+      const cleanEmail = email && isValidEmail(email) ? email.trim().toLowerCase() : "";
+      const cleanUsername = (username || "").trim();
+
       if (supabase) {
-        const filter = identifier
-          ? `phone.eq.${identifier},username.eq.${identifier}`
-          : `phone.eq.${phone},username.eq.${username}`;
-        const { data } = await supabase
-          .from("profiles")
-          .select("id")
-          .or(filter)
-          .maybeSingle();
-        return res.status(200).json({ exists: Boolean(data) });
+        if (rawId) {
+          const found = await findSupabaseProfileByIdentifier(rawId);
+          return res.status(200).json({ exists: Boolean(found) });
+        }
+
+        if (normalizedPhone) {
+          const variants = getPhoneVariants(normalizedPhone);
+          const { data: byPhone } = await supabase
+            .from("profiles")
+            .select("id")
+            .in("phone", variants)
+            .limit(1)
+            .maybeSingle();
+          if (byPhone) return res.status(200).json({ exists: true });
+        }
+
+        if (cleanEmail) {
+          const { data: byEmail } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("email", cleanEmail)
+            .limit(1)
+            .maybeSingle();
+          if (byEmail) return res.status(200).json({ exists: true });
+        }
+
+        if (cleanUsername) {
+          const { data: byUsername } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("username", cleanUsername)
+            .limit(1)
+            .maybeSingle();
+          if (byUsername) return res.status(200).json({ exists: true });
+        }
+
+        return res.status(200).json({ exists: false });
       }
 
-      const exists = localProfiles.some((p) => {
-        if (identifier) {
-          return p.phone === identifier || p.username === identifier;
-        }
-        return (phone && p.phone === phone) || (username && p.username === username);
-      });
+      if (rawId) {
+        return res.status(200).json({ exists: Boolean(findLocalProfileByIdentifier(rawId)) });
+      }
+
+      const phoneVariants = normalizedPhone ? getPhoneVariants(normalizedPhone) : [];
+      const exists = localProfiles.some(
+        (p) =>
+          (phoneVariants.length > 0 && phoneVariants.includes(p.phone)) ||
+          (cleanEmail && p.email?.toLowerCase() === cleanEmail) ||
+          (cleanUsername && p.username === cleanUsername)
+      );
       return res.status(200).json({ exists });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -575,6 +763,41 @@ const createApp = async () => {
       const vonageCfg = getVonageConfig();
 
       if (vonageCfg.configured) {
+        if (vonageCfg.otpChannel === "messages") {
+          const otp = Math.floor(100000 + Math.random() * 900000).toString();
+          const smsRes = await sendVonageSms({
+            to: cleanId,
+            text: `Your ${vonageCfg.brandName} verification code is ${otp}. Valid for 5 minutes.`,
+          });
+
+          if (smsRes.ok) {
+            localOtps.set(cleanId, {
+              otp,
+              vonageRequestId: smsRes.messageUUID,
+              provider: "vonage",
+              expiresAt: Date.now() + 5 * 60 * 1000,
+            });
+            await logOtpEvent({
+              identifier: cleanId,
+              provider: "vonage",
+              requestId: smsRes.messageUUID,
+              status: "requested",
+            });
+            return res.status(200).json({ success: true, provider: "vonage" });
+          }
+
+          await logOtpEvent({
+            identifier: cleanId,
+            provider: "vonage",
+            status: "failed",
+            errorCode: smsRes.errorCode,
+            errorSummary: smsRes.errorText,
+          });
+          return res.status(502).json({
+            error: smsRes.errorText || "Failed to dispatch verification SMS",
+          });
+        }
+
         const startRes = await startVonageVerify(cleanId);
         if (startRes.ok && startRes.requestId) {
           localOtps.set(cleanId, {
@@ -645,7 +868,7 @@ const createApp = async () => {
       const cleanOtp = otp.trim();
       const record = localOtps.get(cleanId);
 
-      if (record && record.provider === "vonage" && record.vonageRequestId) {
+      if (record && record.provider === "vonage" && record.vonageRequestId && !record.otp) {
         const checkRes = await checkVonageVerify(record.vonageRequestId, cleanOtp);
         if (checkRes.ok) {
           localOtps.delete(cleanId);
@@ -673,7 +896,8 @@ const createApp = async () => {
         localOtps.delete(cleanId);
         await logOtpEvent({
           identifier: cleanId,
-          provider: "local_fallback",
+          provider: record.provider,
+          requestId: record.vonageRequestId,
           status: "verified",
         });
         return res.status(200).json({ success: true });
@@ -714,57 +938,266 @@ const createApp = async () => {
     }
   });
 
-  // Auth: Login
+  // Auth: Login (Phone, Email, or Username + Password)
   app.post("/api/auth/login", async (req: Request, res: Response) => {
     try {
       const { identifier, password } = req.body as {
         identifier?: string;
         password?: string;
       };
-      if (!identifier || !password) {
+      const cleanId = (identifier || "").trim();
+      if (!cleanId || !password) {
         return res.status(400).json({ error: "Credentials required" });
       }
 
-      const profile = localProfiles.find(
-        (p) => p.phone === identifier || p.username === identifier
-      );
-      if (!profile || profile.password !== password) {
+      if (supabase) {
+        const data = await findSupabaseProfileByIdentifier(cleanId);
+        const storedPassword = typeof data?.password === "string" ? data.password : "";
+
+        if (!data || !verifyUserPassword(storedPassword, password)) {
+          return res
+            .status(401)
+            .json({ error: "User not found or incorrect information" });
+        }
+
+        if (data.account_status === "suspended") {
+          return res
+            .status(403)
+            .json({ error: "Account suspended. Please contact support." });
+        }
+
+        const { password: _pw, ...safeProfile } = data;
+        void _pw;
+        return res.status(200).json({ profile: safeProfile });
+      }
+
+      const profile = findLocalProfileByIdentifier(cleanId);
+      if (!profile || !verifyUserPassword(profile.password, password)) {
         return res
           .status(401)
           .json({ error: "User not found or incorrect information" });
       }
+      if (profile.account_status === "suspended") {
+        return res
+          .status(403)
+          .json({ error: "Account suspended. Please contact support." });
+      }
 
-      return res.status(200).json({ profile });
+      const { password: _pw, ...safeProfile } = profile;
+      void _pw;
+      return res.status(200).json({ profile: safeProfile });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
     }
   });
 
-  // Auth: Register
+  // Auth: Register WITHOUT OTP (Phone or Email + Password; saves phone number cleanly for UI & DB)
   app.post("/api/auth/register", async (req: Request, res: Response) => {
     try {
-      const { username, phone, password, referralCode } = req.body as {
+      const { username, phone, email, password, referralCode } = req.body as {
         username?: string;
         phone?: string;
+        email?: string;
         password?: string;
         referralCode?: string;
       };
-      if (!username || !phone || !password) {
-        return res.status(400).json({ error: "All fields are required" });
+
+      const rawPhone = (phone || "").trim();
+      const rawEmail = (email || "").trim();
+      const rawUsername = (username || "").trim();
+      const cleanRef = (referralCode || "").trim();
+
+      if (!password || password.length < 6) {
+        return res.status(400).json({ error: "Password must be at least 6 characters" });
       }
 
-      const existing = localProfiles.find(
-        (p) => p.phone === phone || p.username === username
-      );
-      if (existing) {
+      if (!rawPhone && !rawEmail) {
         return res
-          .status(409)
-          .json({ error: "Phone or Username already registered" });
+          .status(400)
+          .json({ error: "Please provide a phone number or email address" });
+      }
+
+      let cleanPhone = "";
+      if (rawPhone) {
+        cleanPhone = normalizeEthiopianPhone(rawPhone);
+        if (!cleanPhone) {
+          return res.status(400).json({
+            error: "Enter a valid Ethiopian phone number (e.g. 0912345678 or +251912345678)",
+          });
+        }
+      }
+
+      let cleanEmail = "";
+      if (rawEmail) {
+        if (!isValidEmail(rawEmail)) {
+          return res.status(400).json({ error: "Enter a valid email address" });
+        }
+        cleanEmail = rawEmail.toLowerCase();
+      }
+
+      const passwordHash = hashUserPassword(password);
+
+      if (supabase) {
+        if (cleanPhone) {
+          const variants = getPhoneVariants(cleanPhone);
+          const { data: existingPhone } = await supabase
+            .from("profiles")
+            .select("id")
+            .in("phone", variants)
+            .limit(1)
+            .maybeSingle();
+          if (existingPhone) {
+            return res.status(409).json({ error: "Phone number is already registered" });
+          }
+        }
+
+        if (cleanEmail) {
+          const { data: existingEmail } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("email", cleanEmail)
+            .limit(1)
+            .maybeSingle();
+          if (existingEmail) {
+            return res.status(409).json({ error: "Email address is already registered" });
+          }
+        }
+
+        if (rawUsername) {
+          const { data: existingUsername } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("username", rawUsername)
+            .limit(1)
+            .maybeSingle();
+          if (existingUsername) {
+            return res.status(409).json({ error: "Username is already taken" });
+          }
+        }
+
+        let fiveDigitId = generateUniqueFiveDigitId();
+        for (let i = 0; i < 10; i++) {
+          const { data: collision } = await supabase
+            .from("profiles")
+            .select("telegram_id")
+            .eq("telegram_id", fiveDigitId)
+            .maybeSingle();
+          if (!collision) break;
+          fiveDigitId = generateUniqueFiveDigitId();
+        }
+
+        let cleanUsername = rawUsername;
+        if (!cleanUsername) {
+          const emailPrefix = cleanEmail
+            ? cleanEmail
+                .split("@")[0]
+                .replace(/[^a-zA-Z0-9_]/g, "")
+                .slice(0, 14)
+            : "";
+          const baseCandidate =
+            emailPrefix.length >= 3 ? emailPrefix : `Player_${fiveDigitId}`;
+          cleanUsername = baseCandidate;
+
+          const { data: nameCollision } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("username", cleanUsername)
+            .limit(1)
+            .maybeSingle();
+
+          if (nameCollision) {
+            cleanUsername = `${baseCandidate}_${fiveDigitId}`;
+          }
+        }
+
+        let validReferrerId: number | null = null;
+        if (/^\d{5}$/.test(cleanRef)) {
+          const { data: refProfile } = await supabase
+            .from("profiles")
+            .select("telegram_id")
+            .eq("telegram_id", Number(cleanRef))
+            .maybeSingle();
+          if (refProfile) {
+            validReferrerId = Number(refProfile.telegram_id);
+          }
+        }
+
+        const { data, error: insertError } = await supabase
+          .from("profiles")
+          .insert([
+            {
+              username: cleanUsername,
+              phone: cleanPhone || null,
+              email: cleanEmail || null,
+              password: passwordHash,
+              balance: 25,
+              bonus_balance: validReferrerId ? 15 : 0,
+              telegram_id: fiveDigitId,
+              referral_id: String(fiveDigitId),
+              referrer_id: validReferrerId,
+              phone_verified: false,
+              account_status: "active",
+            },
+          ])
+          .select("*")
+          .single();
+
+        if (insertError) throw insertError;
+
+        if (cleanPhone) {
+          await syncUserContactPhone(fiveDigitId, cleanPhone);
+        }
+
+        if (validReferrerId) {
+          await supabase.rpc("add_bonus_to_referrer", {
+            r_id: validReferrerId,
+            amount: 15,
+          });
+        }
+
+        const { password: _pw, ...safeProfile } = data as Record<string, unknown>;
+        void _pw;
+        return res.status(200).json({
+          profile: {
+            ...safeProfile,
+            referral_id: String(fiveDigitId),
+          },
+          inviteApplied: Boolean(validReferrerId),
+        });
+      }
+
+      if (cleanPhone) {
+        const variants = getPhoneVariants(cleanPhone);
+        if (localProfiles.some((p) => variants.includes(p.phone))) {
+          return res.status(409).json({ error: "Phone number is already registered" });
+        }
+      }
+      if (cleanEmail) {
+        if (localProfiles.some((p) => p.email?.toLowerCase() === cleanEmail)) {
+          return res.status(409).json({ error: "Email address is already registered" });
+        }
+      }
+      if (rawUsername && localProfiles.some((p) => p.username === rawUsername)) {
+        return res.status(409).json({ error: "Username is already taken" });
       }
 
       const fiveDigitId = generateUniqueFiveDigitId();
-      const cleanRef = (referralCode || "").trim();
+      let cleanUsername = rawUsername;
+      if (!cleanUsername) {
+        const emailPrefix = cleanEmail
+          ? cleanEmail
+              .split("@")[0]
+              .replace(/[^a-zA-Z0-9_]/g, "")
+              .slice(0, 14)
+          : "";
+        const baseCandidate =
+          emailPrefix.length >= 3 ? emailPrefix : `Player_${fiveDigitId}`;
+        cleanUsername = localProfiles.some((p) => p.username === baseCandidate)
+          ? `${baseCandidate}_${fiveDigitId}`
+          : baseCandidate;
+      }
+
       const referrer =
         cleanRef && /^\d{5}$/.test(cleanRef)
           ? localProfiles.find(
@@ -781,7 +1214,7 @@ const createApp = async () => {
           amount: 15,
           type: "referral_bonus",
           status: "completed",
-          metadata: { invitedUsername: username, invitedId: String(fiveDigitId) },
+          metadata: { invitedUsername: cleanUsername, invitedId: String(fiveDigitId) },
           created_at: new Date().toISOString(),
         });
       }
@@ -790,9 +1223,10 @@ const createApp = async () => {
         id: `local-${Date.now()}`,
         telegram_id: fiveDigitId,
         referral_id: String(fiveDigitId),
-        username,
-        phone,
-        password,
+        username: cleanUsername,
+        phone: cleanPhone,
+        email: cleanEmail || undefined,
+        password: passwordHash,
         balance: 25,
         bonus_balance: referrer ? 15 : 0,
         games_played: 0,
@@ -801,10 +1235,16 @@ const createApp = async () => {
         has_deposited: false,
         referrals_count: 0,
         referrer_id: referrer?.telegram_id,
+        account_status: "active",
+        phone_verified: false,
+        created_at: new Date().toISOString(),
       };
       localProfiles.push(newProfile);
+
+      const { password: _pw, ...safeProfile } = newProfile;
+      void _pw;
       return res.status(200).json({
-        profile: newProfile,
+        profile: safeProfile,
         inviteApplied: Boolean(referrer),
       });
     } catch (err) {
@@ -929,13 +1369,35 @@ const createApp = async () => {
         identifier?: string;
         password?: string;
       };
-      const profile = localProfiles.find(
-        (p) => p.phone === identifier || p.username === identifier
-      );
+      const cleanId = (identifier || "").trim();
+      if (!cleanId || !password || password.length < 6) {
+        return res
+          .status(400)
+          .json({ error: "Identifier and password (6+ chars) are required" });
+      }
+
+      const passwordHash = hashUserPassword(password);
+
+      if (supabase) {
+        const existing = await findSupabaseProfileByIdentifier(cleanId);
+        if (!existing?.id) {
+          return res.status(404).json({ error: "User not found" });
+        }
+
+        const { error } = await supabase
+          .from("profiles")
+          .update({ password: passwordHash, updated_at: new Date().toISOString() })
+          .eq("id", existing.id);
+
+        if (error) throw error;
+        return res.status(200).json({ success: true });
+      }
+
+      const profile = findLocalProfileByIdentifier(cleanId);
       if (!profile) {
         return res.status(404).json({ error: "User not found" });
       }
-      profile.password = password;
+      profile.password = passwordHash;
       return res.status(200).json({ success: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1281,6 +1743,12 @@ const createApp = async () => {
         type,
         recipientUsername,
         recipientIdentifier,
+        paymentProvider,
+        method,
+        externalRef,
+        refId,
+        accountNumber,
+        accountHolder,
         status,
       } = req.body as {
         userId: number;
@@ -1288,10 +1756,32 @@ const createApp = async () => {
         type: string;
         recipientUsername?: string;
         recipientIdentifier?: string;
+        paymentProvider?: string;
+        method?: string;
+        externalRef?: string;
+        refId?: string;
+        accountNumber?: string;
+        accountHolder?: string;
         status?: string;
       };
 
+      const numericUserId = Number(userId);
+      const numericAmount = Number(amount);
+      if (!numericUserId || Number.isNaN(numericUserId)) {
+        return res.status(400).json({ error: "Valid userId is required" });
+      }
+
       const lookupInput = (recipientIdentifier || recipientUsername || "").trim();
+      const rawProvider = (paymentProvider || method || "").trim().toLowerCase();
+      const normalizedProvider =
+        rawProvider === "cbe" || rawProvider === "cbe_birr" || rawProvider === "cbe birr"
+          ? "CBE Birr"
+          : rawProvider === "telebirr"
+            ? "Telebirr"
+            : (paymentProvider || method || "").trim() || null;
+      const cleanRef = (externalRef || refId || "").trim() || null;
+      const cleanAccountNumber = (accountNumber || "").trim() || null;
+      const cleanAccountHolder = (accountHolder || "").trim() || null;
 
       if (type === "transfer") {
         if (!lookupInput) {
@@ -1299,7 +1789,7 @@ const createApp = async () => {
             error: "Recipient username or verified phone number is required",
           });
         }
-        if (!amount || amount < 100) {
+        if (!numericAmount || numericAmount < 100) {
           return res.status(400).json({ error: "Minimum transfer is 100 ETB" });
         }
 
@@ -1310,52 +1800,69 @@ const createApp = async () => {
           });
         }
 
-        if (recipient.telegram_id === Number(userId)) {
+        if (recipient.telegram_id === numericUserId) {
           return res.status(400).json({ error: "Cannot transfer balance to yourself" });
         }
 
-        const fee = Number((amount * 0.05).toFixed(2));
-        const totalDeduction = Number((amount + fee).toFixed(2));
+        const fee = Number((numericAmount * 0.05).toFixed(2));
+        const totalDeduction = Number((numericAmount + fee).toFixed(2));
 
         if (supabase) {
           const { data: senderProfile } = await supabase
             .from("profiles")
-            .select("balance")
-            .eq("telegram_id", userId)
+            .select("balance, phone")
+            .eq("telegram_id", numericUserId)
             .maybeSingle();
 
           if (!senderProfile || Number(senderProfile.balance) < totalDeduction) {
             return res.status(400).json({ error: "Insufficient balance for transfer + 5% fee" });
           }
 
+          const nowIso = new Date().toISOString();
+          const newSenderBalance = Number((Number(senderProfile.balance) - totalDeduction).toFixed(2));
+
           const { error: debitErr } = await supabase
             .from("profiles")
-            .update({ balance: Number(senderProfile.balance) - totalDeduction })
-            .eq("telegram_id", userId);
+            .update({ balance: newSenderBalance, updated_at: nowIso })
+            .eq("telegram_id", numericUserId);
           if (debitErr) throw debitErr;
 
           const { error: creditErr } = await supabase
             .from("profiles")
-            .update({ balance: recipient.balance + amount })
+            .update({ balance: Number((recipient.balance + numericAmount).toFixed(2)), updated_at: nowIso })
             .eq("telegram_id", recipient.telegram_id);
           if (creditErr) throw creditErr;
 
-          const { error: txErr } = await supabase.from("transactions").insert([
-            {
-              user_id: userId,
-              amount,
-              type: "transfer",
-              status: "completed",
-              metadata: {
-                recipientUsername: recipient.username,
-                recipientPhone: maskPhone(recipient.phone),
-                fee,
+          const { data: txRow, error: txErr } = await supabase
+            .from("transactions")
+            .insert([
+              {
+                user_id: numericUserId,
+                phone: senderProfile.phone || null,
+                amount: numericAmount,
+                type: "transfer",
+                status: "completed",
+                payment_provider: "Platform Wallet",
+                metadata: {
+                  recipientUsername: recipient.username,
+                  recipientPhone: maskPhone(recipient.phone),
+                  fee,
+                },
               },
-            },
-          ]);
+            ])
+            .select("*")
+            .single();
           if (txErr) throw txErr;
+
+          return res.status(200).json({
+            success: true,
+            balance: newSenderBalance,
+            recipientUsername: recipient.username,
+            recipientPhone: maskPhone(recipient.phone),
+            transaction: txRow,
+          });
         } else {
-          const sender = localProfiles.find((p) => p.telegram_id === Number(userId));
+          const sender = localProfiles.find((p) => p.telegram_id === numericUserId);
           if (sender) {
             if (sender.balance < totalDeduction) {
               return res.status(400).json({ error: "Insufficient balance for transfer + 5% fee" });
@@ -1366,41 +1873,53 @@ const createApp = async () => {
             (p) => p.telegram_id === recipient.telegram_id
           );
           if (localRecipient) {
-            localRecipient.balance = Number((localRecipient.balance + amount).toFixed(2));
+            localRecipient.balance = Number((localRecipient.balance + numericAmount).toFixed(2));
           }
 
-          localTransactions.unshift({
+          const newTx: Record<string, unknown> = {
             id: `tx-${Date.now()}`,
-            user_id: userId,
-            amount,
+            user_id: numericUserId,
+            amount: numericAmount,
             type,
             status: "completed",
+            payment_provider: "Platform Wallet",
             recipient_username: recipient.username,
             metadata: {
               recipientPhone: maskPhone(recipient.phone),
               fee,
             },
             created_at: new Date().toISOString(),
+          };
+          localTransactions.unshift(newTx);
+
+          return res.status(200).json({
+            success: true,
+            balance: sender?.balance,
+            recipientUsername: recipient.username,
+            recipientPhone: maskPhone(recipient.phone),
+            transaction: newTx,
           });
         }
-
-        return res.status(200).json({
-          success: true,
-          recipientUsername: recipient.username,
-          recipientPhone: maskPhone(recipient.phone),
-        });
       }
 
       if (type === "withdraw") {
-        if (!amount || amount < 100) {
+        if (!numericAmount || numericAmount < 100) {
           return res.status(400).json({ error: "Minimum withdrawal is 100 ETB" });
         }
+
+        const withdrawStatus = status === "pending" ? "pending" : "completed";
+        const withdrawMeta: Record<string, unknown> = {
+          ...(lookupInput ? { recipientUsername: lookupInput } : {}),
+          ...(normalizedProvider ? { bank: normalizedProvider, method: rawProvider || normalizedProvider } : {}),
+          ...(cleanAccountNumber ? { accountNumber: cleanAccountNumber } : {}),
+          ...(cleanAccountHolder ? { accountHolder: cleanAccountHolder } : {}),
+        };
 
         if (supabase) {
           const { data: userProfile } = await supabase
             .from("profiles")
-            .select("balance, has_deposited, games_won_after_deposit")
-            .eq("telegram_id", userId)
+            .select("balance, phone, has_deposited, games_won_after_deposit")
+            .eq("telegram_id", numericUserId)
             .maybeSingle();
 
           if (!userProfile) {
@@ -1418,30 +1937,38 @@ const createApp = async () => {
               error: `Withdrawal locked: win at least 2 games after deposit to withdraw (${winsAfterDeposit}/2 won).`,
             });
           }
-          if (Number(userProfile.balance) < amount) {
+          if (Number(userProfile.balance) < numericAmount) {
             return res.status(400).json({ error: "Insufficient balance" });
           }
 
+          const newBalance = Number((Number(userProfile.balance) - numericAmount).toFixed(2));
           const { error: debitErr } = await supabase
             .from("profiles")
-            .update({ balance: Number(userProfile.balance) - amount })
-            .eq("telegram_id", userId);
+            .update({ balance: newBalance, updated_at: new Date().toISOString() })
+            .eq("telegram_id", numericUserId);
           if (debitErr) throw debitErr;
 
-          const { error } = await supabase.from("transactions").insert([
-            {
-              user_id: userId,
-              amount,
-              type: "withdrawal",
-              status: status || "completed",
-              metadata: lookupInput ? { recipientUsername: lookupInput } : {},
-            },
-          ]);
+          const { data: txRow, error } = await supabase
+            .from("transactions")
+            .insert([
+              {
+                user_id: numericUserId,
+                phone: cleanAccountNumber || userProfile.phone || null,
+                amount: numericAmount,
+                type: "withdrawal",
+                status: withdrawStatus,
+                payment_provider: normalizedProvider || "Telebirr",
+                external_ref: cleanRef,
+                metadata: withdrawMeta,
+              },
+            ])
+            .select("*")
+            .single();
           if (error) throw error;
-          return res.status(200).json({ success: true });
+          return res.status(200).json({ success: true, balance: newBalance, transaction: txRow });
         }
 
-        const prof = findLocalProfile(userId);
+        const prof = findLocalProfile(numericUserId);
         if (!prof) {
           return res.status(404).json({ error: "User profile not found" });
         }
@@ -1456,85 +1983,129 @@ const createApp = async () => {
             error: `Withdrawal locked: win at least 2 games after deposit to withdraw (${prof.games_won_after_deposit || 0}/2 won).`,
           });
         }
-        if (prof.balance < amount) {
+        if (prof.balance < numericAmount) {
           return res.status(400).json({ error: "Insufficient balance" });
         }
 
-        prof.balance = Number((prof.balance - amount).toFixed(2));
-        localTransactions.unshift({
+        prof.balance = Number((prof.balance - numericAmount).toFixed(2));
+        const newTx: Record<string, unknown> = {
           id: `tx-${Date.now()}`,
           user_id: prof.telegram_id,
-          amount,
-          type: "withdraw",
-          status: status || "completed",
+          amount: numericAmount,
+          type: "withdrawal",
+          status: withdrawStatus,
+          payment_provider: normalizedProvider || "Telebirr",
+          external_ref: cleanRef || undefined,
+          metadata: withdrawMeta,
           created_at: new Date().toISOString(),
-        });
-        return res.status(200).json({ success: true, balance: prof.balance });
+        };
+        localTransactions.unshift(newTx);
+        return res.status(200).json({ success: true, balance: prof.balance, transaction: newTx });
       }
 
       if (type === "deposit") {
-        if (!amount || amount < 30) {
+        if (!numericAmount || numericAmount < 30) {
           return res.status(400).json({ error: "Minimum deposit is 30 ETB" });
         }
+
+        const depositStatus = status === "completed" ? "completed" : "pending";
+        const depositMeta: Record<string, unknown> = {
+          ...(lookupInput ? { recipientUsername: lookupInput } : {}),
+          ...(normalizedProvider ? { provider: normalizedProvider, method: rawProvider || normalizedProvider } : {}),
+          ...(cleanRef ? { refId: cleanRef } : {}),
+        };
+
         if (supabase) {
-          const { error } = await supabase.from("transactions").insert([
-            {
-              user_id: userId,
-              amount,
-              type: "deposit",
-              status: status || "pending",
-              metadata: lookupInput ? { recipientUsername: lookupInput } : {},
-            },
-          ]);
+          const { data: userProfile } = await supabase
+            .from("profiles")
+            .select("phone")
+            .eq("telegram_id", numericUserId)
+            .maybeSingle();
+
+          const { data: txRow, error } = await supabase
+            .from("transactions")
+            .insert([
+              {
+                user_id: numericUserId,
+                phone: userProfile?.phone || null,
+                amount: numericAmount,
+                type: "deposit",
+                status: depositStatus,
+                payment_provider: normalizedProvider || "Telebirr",
+                external_ref: cleanRef,
+                metadata: depositMeta,
+              },
+            ])
+            .select("*")
+            .single();
           if (error) throw error;
-          return res.status(200).json({ success: true, credited: false });
+          return res.status(200).json({
+            success: true,
+            credited: false,
+            transaction: txRow,
+          });
         }
 
-        const prof = findLocalProfile(userId);
-        if (prof) {
-          prof.balance = Number((prof.balance + amount).toFixed(2));
+        const prof = findLocalProfile(numericUserId);
+        const shouldCreditNow = depositStatus === "completed";
+        if (prof && shouldCreditNow) {
+          prof.balance = Number((prof.balance + numericAmount).toFixed(2));
           prof.has_deposited = true;
         }
-        localTransactions.unshift({
+        const newTx: Record<string, unknown> = {
           id: `tx-${Date.now()}`,
-          user_id: prof?.telegram_id ?? userId,
-          amount,
+          user_id: prof?.telegram_id ?? numericUserId,
+          amount: numericAmount,
           type: "deposit",
-          status: "completed",
+          status: depositStatus,
+          payment_provider: normalizedProvider || "Telebirr",
+          external_ref: cleanRef || undefined,
+          metadata: depositMeta,
           created_at: new Date().toISOString(),
-        });
+        };
+        localTransactions.unshift(newTx);
         return res.status(200).json({
           success: true,
-          credited: true,
-          has_deposited: true,
+          credited: shouldCreditNow,
+          has_deposited: prof?.has_deposited ?? false,
           balance: prof?.balance,
+          transaction: newTx,
         });
       }
 
       if (supabase) {
-        const { error } = await supabase.from("transactions").insert([
-          {
-            user_id: userId,
-            amount,
-            type,
-            status: status || "completed",
-            metadata: lookupInput ? { recipientUsername: lookupInput } : {},
-          },
-        ]);
+        const { data: txRow, error } = await supabase
+          .from("transactions")
+          .insert([
+            {
+              user_id: numericUserId,
+              amount: numericAmount,
+              type,
+              status: status || "completed",
+              payment_provider: normalizedProvider,
+              external_ref: cleanRef,
+              metadata: lookupInput ? { recipientUsername: lookupInput } : {},
+            },
+          ])
+          .select("*")
+          .single();
         if (error) throw error;
+        return res.status(200).json({ success: true, transaction: txRow });
       } else {
-        localTransactions.unshift({
+        const newTx: Record<string, unknown> = {
           id: `tx-${Date.now()}`,
-          user_id: userId,
-          amount,
+          user_id: numericUserId,
+          amount: numericAmount,
           type,
           status: status || "completed",
+          payment_provider: normalizedProvider || undefined,
+          external_ref: cleanRef || undefined,
           recipient_username: lookupInput || undefined,
           created_at: new Date().toISOString(),
-        });
+        };
+        localTransactions.unshift(newTx);
+        return res.status(200).json({ success: true, transaction: newTx });
       }
-
-      return res.status(200).json({ success: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
@@ -1663,30 +2234,126 @@ const createApp = async () => {
     }
   });
 
-  // Update Profile
+  // Update Profile (saves normalized phone to profiles, users & user_contacts)
   app.post("/api/profile/update", async (req: Request, res: Response) => {
     try {
       const { userId, username, phone } = req.body as {
-        userId: number;
-        username: string;
-        phone: string;
+        userId?: number | string;
+        username?: string;
+        phone?: string;
       };
 
-      if (supabase) {
-        const { error } = await supabase
-          .from("profiles")
-          .update({ username, phone })
-          .eq("telegram_id", userId);
-        if (error) throw error;
-      } else {
-        const prof = localProfiles.find((p) => p.telegram_id === Number(userId));
-        if (prof) {
-          prof.username = username;
-          prof.phone = phone;
+      const numericUserId = Number(userId);
+      const cleanUsername = (username || "").trim();
+      const rawPhone = (phone || "").trim();
+
+      if (!numericUserId || Number.isNaN(numericUserId)) {
+        return res.status(400).json({ error: "Valid userId is required" });
+      }
+      if (!cleanUsername) {
+        return res.status(400).json({ error: "Username is required" });
+      }
+
+      let normalizedPhone: string | null = null;
+      if (rawPhone) {
+        normalizedPhone = normalizeEthiopianPhone(rawPhone);
+        if (!normalizedPhone) {
+          return res.status(400).json({
+            error: "Enter a valid Ethiopian phone number (e.g. 0912345678 or +251912345678)",
+          });
         }
       }
 
-      return res.status(200).json({ success: true });
+      if (supabase) {
+        const { data: usernameTaken } = await supabase
+          .from("profiles")
+          .select("id")
+          .eq("username", cleanUsername)
+          .neq("telegram_id", numericUserId)
+          .limit(1)
+          .maybeSingle();
+
+        if (usernameTaken) {
+          return res.status(409).json({ error: "Username is already taken" });
+        }
+
+        if (normalizedPhone) {
+          const variants = getPhoneVariants(normalizedPhone);
+          const { data: phoneTaken } = await supabase
+            .from("profiles")
+            .select("id")
+            .in("phone", variants)
+            .neq("telegram_id", numericUserId)
+            .limit(1)
+            .maybeSingle();
+
+          if (phoneTaken) {
+            return res
+              .status(409)
+              .json({ error: "Phone number is already linked to another account" });
+          }
+        }
+
+        const { data: updatedProfile, error } = await supabase
+          .from("profiles")
+          .update({
+            username: cleanUsername,
+            phone: normalizedPhone,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("telegram_id", numericUserId)
+          .select("*")
+          .maybeSingle();
+
+        if (error) throw error;
+        if (!updatedProfile) {
+          return res.status(404).json({ error: "User profile not found" });
+        }
+
+        await supabase
+          .from("users")
+          .update({ username: cleanUsername, phone: normalizedPhone })
+          .eq("telegram_id", numericUserId);
+
+        if (normalizedPhone) {
+          await syncUserContactPhone(numericUserId, normalizedPhone);
+        }
+
+        const { password: _pw, ...safeProfile } = updatedProfile as Record<string, unknown>;
+        void _pw;
+        return res.status(200).json({ success: true, profile: safeProfile });
+      }
+
+      const prof = localProfiles.find((p) => p.telegram_id === numericUserId);
+      if (!prof) {
+        return res.status(404).json({ error: "User profile not found" });
+      }
+
+      if (
+        localProfiles.some(
+          (p) => p.telegram_id !== numericUserId && p.username === cleanUsername
+        )
+      ) {
+        return res.status(409).json({ error: "Username is already taken" });
+      }
+      if (normalizedPhone) {
+        const variants = getPhoneVariants(normalizedPhone);
+        if (
+          localProfiles.some(
+            (p) => p.telegram_id !== numericUserId && variants.includes(p.phone)
+          )
+        ) {
+          return res
+            .status(409)
+            .json({ error: "Phone number is already linked to another account" });
+        }
+      }
+
+      prof.username = cleanUsername;
+      prof.phone = normalizedPhone || "";
+      const { password: _pw, ...safeProfile } = prof;
+      void _pw;
+      return res.status(200).json({ success: true, profile: safeProfile });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
@@ -1994,6 +2661,177 @@ Guidelines:
       };
       localPaymentProofs.unshift(newProof);
       return res.status(201).json({ success: true, id: newProof.id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Authoritative Player State, Transactions & Payment Proofs Sync (uses service-role Supabase or local fallback)
+  app.get("/api/player/sync/:userId", async (req: Request, res: Response) => {
+    try {
+      const numericUserId = Number(req.params.userId);
+      if (!numericUserId || Number.isNaN(numericUserId) || numericUserId <= 0) {
+        return res.status(400).json({ error: "Valid userId is required" });
+      }
+
+      if (supabase) {
+        const [profileRes, txRes, proofsRes] = await Promise.all([
+          supabase
+            .from("profiles")
+            .select(
+              "id, telegram_id, referral_id, username, profile_picture_url, phone, email, balance, bonus_balance, games_played, games_won, games_won_after_deposit, has_deposited, referrals_count, referrer_id, account_status, phone_verified, is_admin, created_at, updated_at",
+            )
+            .eq("telegram_id", numericUserId)
+            .maybeSingle(),
+          supabase
+            .from("transactions")
+            .select(
+              "id, user_id, phone, amount, type, status, payment_provider, external_ref, reconciled_by, reconciled_at, reconciliation_note, metadata, created_at",
+            )
+            .eq("user_id", numericUserId)
+            .order("created_at", { ascending: false })
+            .limit(50),
+          supabase
+            .from("payment_proofs")
+            .select(
+              "id, user_id, username, provider, ref_id, amount, notes, receipt_filename, status, reviewed_by, reviewed_at, created_at",
+            )
+            .eq("user_id", numericUserId)
+            .order("created_at", { ascending: false })
+            .limit(30),
+        ]);
+
+        if (profileRes.error) throw profileRes.error;
+        if (!profileRes.data) {
+          return res.status(404).json({ error: "Player profile not found" });
+        }
+        if (txRes.error) throw txRes.error;
+        if (proofsRes.error) throw proofsRes.error;
+
+        const p = profileRes.data;
+        const safeProfile = {
+          id: String(p.id),
+          telegram_id: Number(p.telegram_id),
+          referral_id: String(p.referral_id || p.telegram_id),
+          username: p.username || `Player_${p.telegram_id}`,
+          profile_picture_url: p.profile_picture_url || undefined,
+          phone: p.phone || "",
+          email: p.email || undefined,
+          balance: Number(p.balance) || 0,
+          bonus_balance: Number(p.bonus_balance) || 0,
+          games_played: Number(p.games_played) || 0,
+          games_won: Number(p.games_won) || 0,
+          games_won_after_deposit: Number(p.games_won_after_deposit) || 0,
+          has_deposited: Boolean(p.has_deposited),
+          referrals_count: Number(p.referrals_count) || 0,
+          referrer_id: p.referrer_id ? Number(p.referrer_id) : undefined,
+          account_status:
+            (p.account_status as "active" | "suspended" | "flagged") || "active",
+          phone_verified: Boolean(p.phone_verified),
+          is_admin: Boolean(p.is_admin),
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        };
+
+        const transactions = (txRes.data || []).map((tx) => {
+          const meta = (tx.metadata || {}) as Record<string, unknown>;
+          return {
+            id: String(tx.id),
+            type: tx.type,
+            amount: Number(tx.amount) || 0,
+            status: tx.status || "completed",
+            payment_provider:
+              tx.payment_provider ||
+              (meta.provider as string) ||
+              (meta.method as string) ||
+              (meta.bank as string) ||
+              null,
+            external_ref: tx.external_ref || (meta.refId as string) || null,
+            reconciled_by: tx.reconciled_by || null,
+            reconciled_at: tx.reconciled_at || null,
+            reconciliation_note: tx.reconciliation_note || null,
+            recipient_username: (meta.recipientUsername as string) || undefined,
+            metadata: meta,
+            created_at: tx.created_at,
+          };
+        });
+
+        const paymentProofs = (proofsRes.data || []).map((proof) => ({
+          id: String(proof.id),
+          user_id: Number(proof.user_id || numericUserId),
+          username: proof.username || safeProfile.username,
+          provider: proof.provider || "telebirr",
+          ref_id: proof.ref_id,
+          amount: Number(proof.amount) || 0,
+          notes: proof.notes || "",
+          receipt_filename: proof.receipt_filename || "",
+          status: proof.status || "pending",
+          reviewed_by: proof.reviewed_by || null,
+          reviewed_at: proof.reviewed_at || null,
+          created_at: proof.created_at,
+        }));
+
+        return res.status(200).json({
+          profile: safeProfile,
+          transactions,
+          paymentProofs,
+          serverTime: new Date().toISOString(),
+        });
+      }
+
+      const localProf = findLocalProfile(numericUserId);
+      if (!localProf) {
+        return res.status(404).json({ error: "Player profile not found" });
+      }
+
+      const { password: _pw, ...safeLocalProfile } = localProf;
+      void _pw;
+
+      const transactions = localTransactions
+        .filter((tx) => Number(tx.user_id) === localProf.telegram_id)
+        .slice(0, 50)
+        .map((tx) => {
+          const meta = (tx.metadata || {}) as Record<string, unknown>;
+          return {
+            id: String(tx.id),
+            type: String(tx.type),
+            amount: Number(tx.amount) || 0,
+            status: String(tx.status || "completed"),
+            payment_provider:
+              (tx.payment_provider as string) ||
+              (meta.provider as string) ||
+              (meta.method as string) ||
+              (meta.bank as string) ||
+              null,
+            external_ref: (tx.external_ref as string) || (meta.refId as string) || null,
+            reconciled_by: (tx.reconciled_by as string) || null,
+            reconciled_at: (tx.reconciled_at as string) || null,
+            reconciliation_note: (tx.reconciliation_note as string) || null,
+            recipient_username:
+              (tx.recipient_username as string) ||
+              (meta.recipientUsername as string) ||
+              undefined,
+            metadata: meta,
+            created_at: String(tx.created_at || new Date().toISOString()),
+          };
+        });
+
+      const paymentProofs = localPaymentProofs
+        .filter((p) => Number(p.user_id) === localProf.telegram_id)
+        .slice(0, 30);
+
+      return res.status(200).json({
+        profile: {
+          ...safeLocalProfile,
+          referral_id: safeLocalProfile.referral_id || String(safeLocalProfile.telegram_id),
+          account_status: safeLocalProfile.account_status || "active",
+          phone_verified: Boolean(safeLocalProfile.phone_verified),
+        },
+        transactions,
+        paymentProofs,
+        serverTime: new Date().toISOString(),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });

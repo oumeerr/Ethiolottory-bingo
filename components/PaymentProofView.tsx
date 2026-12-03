@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { User, Language } from "../types";
+import { User, Language, PaymentProofItem } from "../types";
 import { createTranslator } from "../services/i18n";
 import { askCustomerAssistant } from "../services/geminiService";
 import { getUserReferralId } from "../lib/utils";
@@ -13,11 +13,20 @@ interface Message {
 interface PaymentProofViewProps {
   user: User;
   lang: Language;
+  syncedProofs?: PaymentProofItem[];
+  onSyncNow?: () => Promise<void> | void;
 }
 
-const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
+const PaymentProofView: React.FC<PaymentProofViewProps> = ({
+  user,
+  lang,
+  syncedProofs = [],
+  onSyncNow,
+}) => {
   const t = createTranslator(lang);
   const [activeTab, setActiveTab] = useState<"upload" | "chat">("upload");
+  const [provider, setProvider] = useState<"telebirr" | "cbe_birr">("telebirr");
+  const [amount, setAmount] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [refId, setRefId] = useState("");
   const [notes, setNotes] = useState("");
@@ -51,12 +60,17 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
     }
   };
 
+  useEffect(() => {
+    void onSyncNow?.();
+  }, [onSyncNow]);
+
   const [uploadStatus, setUploadStatus] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const handleUpload = async () => {
     if (!file || !refId.trim()) return;
     setIsUploading(true);
     setUploadStatus(null);
+    const parsedAmt = amount.trim() ? Number(amount) : 0;
     try {
       const res = await fetch("/api/payment-proofs", {
         method: "POST",
@@ -64,8 +78,9 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
         body: JSON.stringify({
           userId: user.telegram_id || user.id,
           username: user.username,
-          provider: "telebirr",
+          provider: provider === "cbe_birr" ? "CBE Birr" : "Telebirr",
           refId: refId.trim(),
+          amount: !Number.isNaN(parsedAmt) && parsedAmt > 0 ? parsedAmt : 0,
           notes: notes.trim(),
           receiptFilename: file.name,
         }),
@@ -74,10 +89,13 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
       if (!res.ok) {
         throw new Error(data.error || "Submission failed");
       }
+      const submittedRef = refId.trim();
       setFile(null);
       setRefId("");
+      setAmount("");
       setNotes("");
-      setUploadStatus({ type: "success", text: `${t("done")} (${refId.trim()})` });
+      setUploadStatus({ type: "success", text: `${t("done")} (${submittedRef})` });
+      await onSyncNow?.();
     } catch (err) {
       setUploadStatus({
         type: "error",
@@ -167,17 +185,57 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
           </div>
 
           <div className="space-y-4">
-            <div>
-              <label className="text-[10px] font-black uppercase text-hb-muted tracking-widest mb-1.5 block ml-1">
-                {t("transactionRefId")}
-              </label>
-              <input
-                type="text"
-                value={refId}
-                onChange={(e) => setRefId(e.target.value)}
-                placeholder="1234567890"
-                className="w-full input-human"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setProvider("telebirr")}
+                className={`py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition-all ${
+                  provider === "telebirr"
+                    ? "bg-hb-gold text-hb-blueblack border-hb-gold"
+                    : "bg-hb-surface text-hb-muted border-hb-border"
+                }`}
+              >
+                Telebirr
+              </button>
+              <button
+                type="button"
+                onClick={() => setProvider("cbe_birr")}
+                className={`py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition-all ${
+                  provider === "cbe_birr"
+                    ? "bg-hb-gold text-hb-blueblack border-hb-gold"
+                    : "bg-hb-surface text-hb-muted border-hb-border"
+                }`}
+              >
+                CBE Birr
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-[10px] font-black uppercase text-hb-muted tracking-widest mb-1.5 block ml-1">
+                  {t("transactionRefId")}
+                </label>
+                <input
+                  type="text"
+                  value={refId}
+                  onChange={(e) => setRefId(e.target.value)}
+                  placeholder="1234567890"
+                  className="w-full input-human"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-black uppercase text-hb-muted tracking-widest mb-1.5 block ml-1">
+                  {t("depositAmountLabel")}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  placeholder="500"
+                  className="w-full input-human"
+                />
+              </div>
             </div>
 
             <div>
@@ -249,6 +307,77 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({ user, lang }) => {
               )}
               {isUploading ? t("uploading") : t("submitVerification")}
             </button>
+
+            {/* Live Admin-Synced Submitted Proofs Status */}
+            <div className="pt-4 space-y-3">
+              <div className="flex items-center justify-between px-1">
+                <h3 className="text-[11px] font-black text-hb-muted uppercase tracking-widest">
+                  {t("submittedProofsTitle")}
+                </h3>
+                <span className="text-[9px] font-black uppercase text-emerald-400">
+                  ● {t("liveSyncedTag")}
+                </span>
+              </div>
+              {syncedProofs.length === 0 ? (
+                <div className="p-4 rounded-2xl border border-dashed border-hb-border text-center text-[11px] text-hb-muted">
+                  {t("noProofsSubmitted")}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {syncedProofs.map((proof) => {
+                    const badgeClass =
+                      proof.status === "approved"
+                        ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                        : proof.status === "rejected"
+                          ? "bg-red-500/15 text-red-400 border-red-500/30"
+                          : "bg-amber-500/15 text-amber-400 border-amber-500/30";
+                    const statusText =
+                      proof.status === "approved"
+                        ? t("approvedStatus")
+                        : proof.status === "rejected"
+                          ? t("rejectedStatus")
+                          : t("pendingStatus");
+                    return (
+                      <div
+                        key={proof.id}
+                        className="bg-hb-surface border border-hb-border rounded-2xl p-3.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-xs font-black text-white uppercase">
+                              {proof.provider}
+                            </span>
+                            <span className="text-[11px] font-mono text-hb-gold truncate">
+                              {proof.ref_id}
+                            </span>
+                          </div>
+                          <span
+                            className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md border ${badgeClass}`}
+                          >
+                            {statusText}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-hb-muted">
+                          <span>
+                            {proof.amount > 0
+                              ? `${proof.amount.toLocaleString()} ${t("etb")}`
+                              : "—"}
+                          </span>
+                          <span>
+                            {new Date(proof.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        {proof.notes && (
+                          <div className="text-[10px] text-white/80 font-medium pt-0.5">
+                            {proof.notes}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             <div className="pt-2">
               <SupportChannels variant="dark" lang={lang} />
