@@ -2166,9 +2166,10 @@ const createApp = async () => {
       }
 
       const winnerProfile = findLocalProfile(winnerId);
-      if (!supabase && winnerProfile) {
+      const numericPrize = Number(prizeAmount) || 0;
+      if (winnerProfile) {
         winnerProfile.balance = Number(
-          (winnerProfile.balance + (Number(prizeAmount) || 0)).toFixed(2)
+          (winnerProfile.balance + numericPrize).toFixed(2)
         );
         winnerProfile.games_won += 1;
         if (winnerProfile.has_deposited) {
@@ -2177,10 +2178,46 @@ const createApp = async () => {
       }
 
       if (supabase) {
+        const { data: existingProf } = await supabase
+          .from("profiles")
+          .select("balance, games_won, games_won_after_deposit, has_deposited, phone")
+          .eq("telegram_id", Number(winnerId))
+          .maybeSingle();
+
+        if (existingProf) {
+          const nextBal = Number((Number(existingProf.balance || 0) + numericPrize).toFixed(2));
+          const nextWins = Number(existingProf.games_won || 0) + 1;
+          const nextWinsAfterDep = existingProf.has_deposited
+            ? Number(existingProf.games_won_after_deposit || 0) + 1
+            : Number(existingProf.games_won_after_deposit || 0);
+
+          await supabase
+            .from("profiles")
+            .update({
+              balance: nextBal,
+              games_won: nextWins,
+              games_won_after_deposit: nextWinsAfterDep,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("telegram_id", Number(winnerId));
+
+          await supabase.from("transactions").insert([
+            {
+              user_id: Number(winnerId),
+              phone: existingProf.phone || null,
+              amount: numericPrize,
+              type: "game_reward",
+              status: "completed",
+              payment_provider: "Game Prize",
+              metadata: { roundNumber: activeRound?.roundNumber || roundNumber, cardId, mode },
+            },
+          ]);
+        }
+
         const { error } = await supabase.from("game_history").insert([
           {
             winner_id: winnerId,
-            prize_amount: prizeAmount,
+            prize_amount: numericPrize,
             card_id: cardId,
             mode,
             called_numbers: calledNumbers,
@@ -2193,12 +2230,22 @@ const createApp = async () => {
         localGames.unshift({
           id: `gm-${Math.random().toString(36).substring(2, 8)}`,
           winner_id: Number(winnerId) || 0,
-          prize_amount: Number(prizeAmount) || 0,
+          prize_amount: numericPrize,
           card_id: Number(cardId) || 1,
           mode: mode === "mini" ? "mini" : "classic",
           called_numbers: Array.isArray(calledNumbers) ? calledNumbers : [],
           win_numbers: Array.isArray(winNumbers) ? winNumbers : [],
           player_count: activeRound?.players.length || Number(itemCount) || 2,
+          created_at: new Date().toISOString(),
+        });
+        localTransactions.unshift({
+          id: `tx-win-${Date.now()}`,
+          user_id: Number(winnerId),
+          amount: numericPrize,
+          type: "game_reward",
+          status: "completed",
+          payment_provider: "Game Prize",
+          metadata: { cardId, mode },
           created_at: new Date().toISOString(),
         });
       }

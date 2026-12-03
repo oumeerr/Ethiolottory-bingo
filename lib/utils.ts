@@ -14,9 +14,11 @@ export function getUserReferralId(user: {
   telegram_id?: number;
   id?: string;
 }): string {
+  // If referral_id is already a valid 5-digit string or number, use it
   if (user.referral_id !== undefined && /^\d{5}$/.test(String(user.referral_id))) {
     return String(user.referral_id);
   }
+  // If telegram_id is a valid 5-digit number, use it directly as the 5-digit ID/Code
   if (
     typeof user.telegram_id === "number" &&
     user.telegram_id >= 10000 &&
@@ -24,8 +26,13 @@ export function getUserReferralId(user: {
   ) {
     return String(user.telegram_id);
   }
+  // If id is numeric and in 5-digit range
+  const numId = Number(user.id);
+  if (!Number.isNaN(numId) && numId >= 10000 && numId <= 99999) {
+    return String(numId);
+  }
 
-  // Deterministic 5-digit fallback derived from existing ID
+  // Deterministic 5-digit derivation matching user id
   const seedStr = String(user.telegram_id || user.id || "10001");
   let hash = 0;
   for (let i = 0; i < seedStr.length; i++) {
@@ -35,9 +42,5 @@ export function getUserReferralId(user: {
 }
 
 export function buildInviteLink(referralId: string): string {
-  const origin =
-    typeof window !== "undefined" && window.location?.origin
-      ? window.location.origin
-      : "";
-  return `${origin}/?ref=${referralId}`;
+  return `https://ethiolottory-bingo.vercel.app/?ref=${referralId}&user_id=${referralId}`;
 }
