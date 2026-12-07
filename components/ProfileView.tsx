@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Language, User } from "../types";
 import { getUserReferralId, buildInviteLink } from "../lib/utils";
 import { createTranslator } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 
 interface ProfileViewProps {
   user: User;
@@ -45,7 +46,10 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, setUser, lang }) => {
         }),
       });
 
-      const data = await response.json().catch(() => ({}));
+      const data = await safeReadJson<{
+        error?: string;
+        profile?: { phone?: string; username?: string };
+      }>(response);
       if (!response.ok) {
         throw new Error(data.error || t("profileUpdateFailedMsg"));
       }

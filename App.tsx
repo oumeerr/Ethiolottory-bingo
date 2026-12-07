@@ -598,7 +598,15 @@ const PlayerApp: React.FC = () => {
       ]);
 
       if (gameRes && gameRes.ok) {
-        const gData = await gameRes.json().catch(() => null);
+        const gData = await safeReadJson<{
+          roundNumber?: number;
+          status?: GameLobbyState["status"];
+          countdown_end?: string | null;
+          secondsRemaining?: number;
+          players?: number;
+          totalCardsStaked?: number;
+          activeRound?: GameLobbyState["activeRound"];
+        }>(gameRes).catch(() => null);
         if (gData) {
           setGameState((prev) => ({
             ...prev,

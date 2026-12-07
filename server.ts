@@ -606,6 +606,33 @@ const resolveRecipient = async (rawIdentifier: string): Promise<ResolvedRecipien
 const createApp = async () => {
   const app = express();
   app.set("trust proxy", 1);
+
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const rawMatched =
+      (req.headers["x-matched-path"] as string) ||
+      (req.headers["x-vercel-matched-path"] as string) ||
+      (req.headers["x-forwarded-uri"] as string) ||
+      (req.headers["x-original-uri"] as string);
+
+    if (
+      rawMatched &&
+      rawMatched.startsWith("/api") &&
+      (!req.url || req.url === "/api" || req.url === "/api/")
+    ) {
+      const origUrl = req.url || "";
+      const qIdx = origUrl.indexOf("?");
+      const query = qIdx !== -1 ? origUrl.substring(qIdx) : "";
+      const matchedPath = rawMatched.split("?")[0];
+      req.url =
+        matchedPath +
+        (query ||
+          (rawMatched.includes("?")
+            ? rawMatched.substring(rawMatched.indexOf("?"))
+            : ""));
+    }
+    next();
+  });
+
   app.use(
     cors({
       origin: (origin, callback) => {

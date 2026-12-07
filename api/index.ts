@@ -3,6 +3,29 @@ import appPromise from "../server";
 
 export default async function handler(req: Request, res: Response) {
   try {
+    const rawMatched =
+      (req.headers["x-matched-path"] as string) ||
+      (req.headers["x-vercel-matched-path"] as string) ||
+      (req.headers["x-forwarded-uri"] as string) ||
+      (req.headers["x-original-uri"] as string);
+
+    if (
+      rawMatched &&
+      rawMatched.startsWith("/api") &&
+      (!req.url || req.url === "/api" || req.url === "/api/")
+    ) {
+      const origUrl = req.url || "";
+      const qIdx = origUrl.indexOf("?");
+      const query = qIdx !== -1 ? origUrl.substring(qIdx) : "";
+      const matchedPath = rawMatched.split("?")[0];
+      req.url =
+        matchedPath +
+        (query ||
+          (rawMatched.includes("?")
+            ? rawMatched.substring(rawMatched.indexOf("?"))
+            : ""));
+    }
+
     const app = await appPromise;
     await new Promise<void>((resolve) => {
       const done = () => {
@@ -22,7 +45,8 @@ export default async function handler(req: Request, res: Response) {
     console.error("Vercel Serverless Function Error:", err);
     if (!res.headersSent) {
       res.setHeader("Content-Type", "application/json");
-      return res.status(500).json({ error: message });
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: message }));
     }
   }
 }
