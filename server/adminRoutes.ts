@@ -2,7 +2,14 @@ import crypto from "crypto";
 import type { Express, Request, Response, NextFunction } from "express";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import { APP_CONFIG } from "../config";
+import {
+  ADMIN_EMAIL,
+  APP_CONFIG,
+  OWNER_EMAIL,
+  getAuthorizedAdminRole,
+  isAuthorizedAdminOrOwner,
+  isAuthorizedAdminPhone,
+} from "../config";
 import type {
   AdminActiveRoundItem,
   AdminActivityItem,
@@ -20,7 +27,7 @@ import type {
   DailySeriesPoint,
   ServiceHealthItem,
 } from "../types/admin";
-import { getVonageConfig } from "./vonageService";
+
 
 export const ADMIN_ROLE_PERMISSIONS: Record<AdminRole, AdminPermission[]> = {
   super_admin: [
@@ -88,6 +95,8 @@ export interface AdminContext {
     telegram_id: number;
     username: string;
     phone: string;
+    email?: string;
+    password?: string;
     balance: number;
     bonus_balance: number;
     games_played: number;
@@ -119,7 +128,6 @@ export interface AdminContext {
     created_at: string;
   }>;
   localTransactions: Array<Record<string, unknown>>;
-  localOtpEvents: AdminOtpEventItem[];
   localPaymentProofs: AdminPaymentProofRecord[];
   localAuditLogs: AdminAuditLogRecord[];
   getLobbySnapshot: () => {
@@ -292,6 +300,14 @@ const verifyAdminPassword = (storedHash: string | null | undefined, supplied: st
   }
 };
 
+const verifyUserAccountPassword = (stored: string | null | undefined, supplied: string): boolean => {
+  if (!stored || !supplied) return false;
+  if (stored.startsWith("scrypt$")) {
+    return verifyAdminPassword(stored, supplied);
+  }
+  return safeStringCompare(stored, supplied);
+};
+
 interface LocalAdminAccount {
   id: string;
   email: string;
@@ -309,9 +325,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
   const localAdmins: LocalAdminAccount[] = [
     {
-      id: "admin-local-1",
-      email: (process.env.ADMIN_BOOTSTRAP_EMAIL || "admin@ethiolottorybingo.com").toLowerCase(),
-      full_name: "Platform Super Admin",
+      id: "admin-local-owner",
+      email: OWNER_EMAIL,
+      full_name: "Platform Owner",
       passwordHash: "",
       role: "super_admin",
       permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
@@ -320,12 +336,12 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       created_at: new Date(Date.now() - 14 * 86_400_000).toISOString(),
     },
     {
-      id: "admin-local-2",
-      email: "finance@ethiolottorybingo.com",
-      full_name: "Finance Reconciliation Lead",
+      id: "admin-local-admin",
+      email: ADMIN_EMAIL,
+      full_name: "Platform Admin",
       passwordHash: "",
-      role: "finance_ops",
-      permissions: ADMIN_ROLE_PERMISSIONS.finance_ops,
+      role: "admin",
+      permissions: ADMIN_ROLE_PERMISSIONS.admin,
       is_active: true,
       last_login_at: null,
       created_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
@@ -407,6 +423,11 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       if (!sessionUser) {
         return res.status(401).json({
           error: "Admin authentication required. Please sign in to continue.",
+        });
+      }
+      if (!isAuthorizedAdminOrOwner(sessionUser.email, sessionUser.phone)) {
+        return res.status(403).json({
+          error: "Access denied. Only Owner and Admin accounts are authorized.",
         });
       }
 
@@ -520,7 +541,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
     return res.status(200).json({
       dataMode,
       supabaseConfigured: ctx.isSupabaseReady,
-      vonageConfigured: getVonageConfig().configured,
+      vonageConfigured: false,
       needsSetup: setupState.needsSetup,
     });
   });
@@ -528,17 +549,20 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   // One-Time First-Run Super Admin Setup / Claim (locks permanently once claimed or env secret is set)
   app.post("/api/admin/auth/claim", authRateLimiter, async (req: Request, res: Response) => {
     const schema = z.object({
-      email: z.string().email(),
+      identifier: z.string().min(3).max(200).optional(),
+      email: z.string().email().optional(),
       password: z.string().min(6).max(200),
       fullName: z.string().min(2).max(100).optional(),
     });
 
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: "Enter a valid email and a password (6+ characters)." });
+      return res.status(400).json({ error: "Enter a valid email or authorized phone and a password (6+ characters)." });
     }
 
-    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+    const rawIdentifier = (parsed.data.identifier || parsed.data.email || "").trim();
+    const isPhoneClaim = isAuthorizedAdminPhone(rawIdentifier);
+    const normalizedEmail = isPhoneClaim ? OWNER_EMAIL : rawIdentifier.toLowerCase();
     const password = parsed.data.password;
 
     try {
@@ -548,6 +572,17 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           error: "Administrator setup is already complete. Please sign in with your password.",
         });
       }
+
+      if (!isAuthorizedAdminOrOwner(normalizedEmail, rawIdentifier)) {
+        return res.status(403).json({
+          error: "Access denied. Only the Owner or Admin account can claim Admin Portal access.",
+        });
+      }
+
+      const assignedRole = getAuthorizedAdminRole(normalizedEmail, rawIdentifier) || "admin";
+      const assignedPermissions = ADMIN_ROLE_PERMISSIONS[assignedRole];
+      const defaultFullName =
+        assignedRole === "super_admin" ? "Platform Owner" : "Platform Admin";
 
       if (ctx.supabase) {
         const { data: allAdmins, error: listErr } = await ctx.supabase
@@ -569,21 +604,15 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           (r) => String(r.email || "").toLowerCase() === normalizedEmail,
         );
 
-        if (existingRows.length > 0) {
-          if (!targetAdmin || !targetAdmin.is_active || targetAdmin.role !== "super_admin") {
-            return res.status(403).json({
-              error: "This email is not listed as an active Super Admin in admin_users.",
-            });
-          }
-        } else {
+        if (!targetAdmin) {
           const { data: inserted, error: insertErr } = await ctx.supabase
             .from("admin_users")
             .insert([
               {
                 email: normalizedEmail,
-                full_name: parsed.data.fullName?.trim() || "Platform Owner",
-                role: "super_admin",
-                permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+                full_name: parsed.data.fullName?.trim() || defaultFullName,
+                role: assignedRole,
+                permissions: assignedPermissions,
                 is_active: true,
                 created_by: "first_run_claim",
               },
@@ -591,9 +620,13 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             .select("id, auth_user_id, email, full_name, role, permissions, is_active")
             .single();
           if (insertErr || !inserted) {
-            return res.status(500).json({ error: "Failed to initialize super admin record." });
+            return res.status(500).json({ error: "Failed to initialize admin record." });
           }
           targetAdmin = inserted;
+        } else if (!targetAdmin.is_active) {
+          return res.status(403).json({
+            error: "This admin account is deactivated.",
+          });
         }
 
         const { data: usersPage, error: usersErr } = await ctx.supabase.auth.admin.listUsers({
@@ -680,10 +713,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         localTarget = {
           id: `admin-local-${Date.now()}`,
           email: normalizedEmail,
-          full_name: parsed.data.fullName?.trim() || "Platform Super Admin",
+          full_name: parsed.data.fullName?.trim() || defaultFullName,
           passwordHash: hashAdminPassword(password),
-          role: "super_admin",
-          permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+          role: assignedRole,
+          permissions: assignedPermissions,
           is_active: true,
           last_login_at: new Date().toISOString(),
           created_at: new Date().toISOString(),
@@ -720,6 +753,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   // Server-Verified Admin Login
   app.post("/api/admin/auth/login", authRateLimiter, async (req: Request, res: Response) => {
     const schema = z.object({
+      identifier: z.string().min(3).max(200).optional(),
       email: z.string().email().optional(),
       password: z.string().min(6).max(200).optional(),
       supabaseAccessToken: z.string().min(10).optional(),
@@ -727,18 +761,29 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: "Enter a valid email and password." });
+      return res.status(400).json({ error: "Enter a valid email or phone and password." });
     }
 
-    const { email, password, supabaseAccessToken } = parsed.data;
-    const normalizedEmail = (email || "").trim().toLowerCase();
+    const { identifier, email, password, supabaseAccessToken } = parsed.data;
+    const rawIdentifier = (identifier || email || "").trim();
+    const isPhoneLogin = isAuthorizedAdminPhone(rawIdentifier);
+    const normalizedEmail = isPhoneLogin ? OWNER_EMAIL : rawIdentifier.toLowerCase();
     const bootstrapEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || "").trim().toLowerCase();
     const bootstrapPassword = (process.env.ADMIN_BOOTSTRAP_PASSWORD || "").trim();
+    const ownerDefaultPassword = (process.env.OWNER_DEFAULT_PASSWORD || "Oumer@12").trim();
+    const ownerPhoneVariants = ["+251950842537", "0950842537", "950842537", "251950842537"];
 
     try {
+      if (!supabaseAccessToken && !isAuthorizedAdminOrOwner(normalizedEmail, rawIdentifier)) {
+        return res.status(403).json({
+          error: "Access denied. Only Owner and Admin accounts can access the Admin Portal.",
+        });
+      }
+
       if (ctx.supabase) {
         let verifiedEmail = "";
         let authUserId = "";
+        let verifiedPhone = isPhoneLogin ? "+251950842537" : "";
 
         if (supabaseAccessToken) {
           const { data: userRes, error: userErr } = await ctx.supabase.auth.getUser(
@@ -757,6 +802,40 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           safeStringCompare(password, bootstrapPassword)
         ) {
           verifiedEmail = bootstrapEmail;
+        } else if (isPhoneLogin && password) {
+          const { data: ownerProfile } = await ctx.supabase
+            .from("profiles")
+            .select("id, phone, email, password")
+            .in("phone", ownerPhoneVariants)
+            .limit(1)
+            .maybeSingle();
+
+          const storedProfilePw =
+            typeof ownerProfile?.password === "string" ? ownerProfile.password : "";
+
+          if (ownerProfile && verifyUserAccountPassword(storedProfilePw, password)) {
+            verifiedEmail = OWNER_EMAIL;
+            verifiedPhone = ownerProfile.phone || "+251950842537";
+          } else if (!ownerProfile && ownerDefaultPassword && safeStringCompare(password, ownerDefaultPassword)) {
+            verifiedEmail = OWNER_EMAIL;
+            verifiedPhone = "+251950842537";
+          } else if (ctx.supabaseUrl && ctx.supabaseAnonKey) {
+            const authClient = createClient(ctx.supabaseUrl, ctx.supabaseAnonKey, {
+              auth: { persistSession: false, autoRefreshToken: false },
+            });
+            const { data: signInData } = await authClient.auth.signInWithPassword({
+              email: OWNER_EMAIL,
+              password,
+            });
+            if (signInData.user?.email) {
+              verifiedEmail = signInData.user.email.toLowerCase();
+              authUserId = signInData.user.id;
+            }
+          }
+
+          if (!verifiedEmail) {
+            return res.status(401).json({ error: "Invalid administrator phone or password." });
+          }
         } else if (normalizedEmail && password) {
           if (!ctx.supabaseUrl || !ctx.supabaseAnonKey) {
             return res.status(503).json({
@@ -790,14 +869,21 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           verifiedEmail = signInData.user.email.toLowerCase();
           authUserId = signInData.user.id;
         } else {
-          return res.status(400).json({ error: "Email and password are required." });
+          return res.status(400).json({ error: "Email or phone and password are required." });
         }
 
-        const { data: adminRow, error: adminErr } = await ctx.supabase
+        if (!isAuthorizedAdminOrOwner(verifiedEmail, verifiedPhone)) {
+          return res.status(403).json({
+            error: "Access denied. Only Owner and Admin accounts can access the Admin Portal.",
+          });
+        }
+
+        const { data: initialAdminRow, error: adminErr } = await ctx.supabase
           .from("admin_users")
           .select("id, auth_user_id, email, full_name, role, permissions, is_active")
           .ilike("email", verifiedEmail)
           .maybeSingle();
+        let adminRow = initialAdminRow;
 
         if (adminErr) {
           return res.status(500).json({
@@ -806,7 +892,33 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           });
         }
 
-        if (!adminRow || !adminRow.is_active) {
+        if (!adminRow) {
+          const autoRole = getAuthorizedAdminRole(verifiedEmail, verifiedPhone) || "admin";
+          const { data: createdRow, error: createRowErr } = await ctx.supabase
+            .from("admin_users")
+            .insert([
+              {
+                auth_user_id: authUserId || null,
+                email: verifiedEmail,
+                full_name: autoRole === "super_admin" ? "Platform Owner" : "Platform Admin",
+                role: autoRole,
+                permissions: ADMIN_ROLE_PERMISSIONS[autoRole],
+                is_active: true,
+                created_by: "authorized_owner_admin_sync",
+              },
+            ])
+            .select("id, auth_user_id, email, full_name, role, permissions, is_active")
+            .single();
+
+          if (createRowErr || !createdRow) {
+            return res.status(403).json({
+              error: "This account is not authorized for the Admin Portal.",
+            });
+          }
+          adminRow = createdRow;
+        }
+
+        if (!adminRow.is_active) {
           return res.status(403).json({
             error: "This account is not authorized for the Admin Portal.",
           });
@@ -829,6 +941,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         const sessionUser: AdminSessionUser = {
           id: String(adminRow.id),
           email: adminRow.email,
+          phone: verifiedPhone || undefined,
           fullName: adminRow.full_name,
           role,
           permissions,
@@ -846,13 +959,24 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       }
 
       // Local Demo Mode (only active when Supabase service role is not configured)
-      if (!normalizedEmail || !password) {
-        return res.status(400).json({ error: "Email and password are required." });
+      if (!rawIdentifier || !password) {
+        return res.status(400).json({ error: "Email or phone and password are required." });
+      }
+      if (!isAuthorizedAdminOrOwner(normalizedEmail, rawIdentifier)) {
+        return res.status(403).json({
+          error: "Access denied. Only Owner and Admin accounts can access the Admin Portal.",
+        });
       }
 
       const matchedLocal = localAdmins.find(
         (a) => a.email.toLowerCase() === normalizedEmail && a.is_active,
       );
+
+      const matchedLocalPhoneProfile = isPhoneLogin
+        ? ctx.localProfiles.find(
+            (p) => isAuthorizedAdminPhone(p.phone) && verifyUserAccountPassword(p.password, password),
+          )
+        : undefined;
 
       const matchesBootstrapEnv =
         bootstrapPassword.length >= 6 &&
@@ -862,21 +986,25 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         Boolean(matchedLocal?.passwordHash) &&
         verifyAdminPassword(matchedLocal?.passwordHash, password);
 
-      if (!matchedLocal || (!matchesBootstrapEnv && !matchesClaimedHash)) {
+      if (
+        !matchedLocal ||
+        (!matchesBootstrapEnv && !matchesClaimedHash && !matchedLocalPhoneProfile)
+      ) {
         const setupState = await getAdminSetupState().catch(() => ({ needsSetup: false }));
-        if (setupState.needsSetup) {
+        if (setupState.needsSetup && !isPhoneLogin) {
           return res.status(401).json({
             error: "Admin password is not set up yet. Complete the First-Run Admin Setup below.",
             needsSetup: true,
           });
         }
-        return res.status(401).json({ error: "Invalid administrator email or password." });
+        return res.status(401).json({ error: "Invalid administrator email/phone or password." });
       }
 
       matchedLocal.last_login_at = new Date().toISOString();
       const sessionUser: AdminSessionUser = {
         id: matchedLocal.id,
         email: matchedLocal.email,
+        phone: isPhoneLogin ? "+251950842537" : undefined,
         fullName: matchedLocal.full_name,
         role: matchedLocal.role,
         permissions: matchedLocal.permissions,
@@ -1114,30 +1242,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   };
 
   const loadOtpEvents = async (): Promise<AdminOtpEventItem[]> => {
-    if (ctx.supabase) {
-      const { data, error } = await ctx.supabase
-        .from("otp_events")
-        .select(
-          "id, masked_recipient, provider, request_id, status, error_code, error_summary, created_at",
-        )
-        .order("created_at", { ascending: false })
-        .limit(500);
-
-      if (!error && data) {
-        return data.map((row) => ({
-          id: String(row.id),
-          masked_recipient: row.masked_recipient,
-          provider: row.provider as "vonage" | "local_fallback",
-          request_id: row.request_id || null,
-          status: row.status as AdminOtpEventItem["status"],
-          error_code: row.error_code || null,
-          error_summary: row.error_summary || null,
-          created_at: row.created_at,
-        }));
-      }
-    }
-
-    return ctx.localOtpEvents;
+    return [];
   };
 
   const loadPaymentProofs = async (): Promise<AdminPaymentProofRecord[]> => {
@@ -1257,7 +1362,6 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             .reduce((s, g) => s + g.house_fee, 0),
         }));
 
-        const vonageCfg = getVonageConfig();
         const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
         const serviceHealth: ServiceHealthItem[] = [
           {
@@ -1281,15 +1385,6 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                 ? "Server-verified admin JWT + RBAC active"
                 : "Demo session signing active (connect Supabase for production Auth)",
             mode: ctx.isSupabaseReady && Boolean(ctx.supabaseAnonKey) ? "live" : "fallback",
-          },
-          {
-            id: "vonage-verify",
-            name: "Vonage Verify OTP",
-            status: vonageCfg.configured ? "operational" : "unconfigured",
-            detail: vonageCfg.configured
-              ? `Active sender brand: ${vonageCfg.brandName}`
-              : "Local fallback OTP active (add VONAGE_API_KEY & VONAGE_API_SECRET)",
-            mode: vonageCfg.configured ? "live" : "fallback",
           },
           {
             id: "gemini-ai",
@@ -1677,8 +1772,35 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         const modeFilter = String(req.query.mode || "all");
         const search = String(req.query.search || "").trim().toLowerCase();
         const lobby = ctx.getLobbySnapshot();
-        let games = await loadCompletedGames();
+        const allGames = await loadCompletedGames();
+        const users = await loadUsers();
+        const totalHouseFee = allGames.reduce((acc, g) => acc + (g.house_fee || 0), 0);
+        const totalUserBalance = users.reduce((acc, u) => acc + (u.balance || 0) + (u.bonus_balance || 0), 0);
+        const allUsersBalances = users.map((u) => ({
+          telegram_id: u.telegram_id,
+          username: u.username,
+          balance: u.balance,
+          bonus_balance: u.bonus_balance,
+        }));
 
+        const stakeMap = new Map<number, { gamesCount: number; totalHouseFee: number; totalPool: number }>();
+        for (const g of allGames) {
+          const estimatedStake = Math.round((g.prize_amount + g.house_fee) / Math.max(1, g.player_count)) || 50;
+          const roundedStake = Math.round(estimatedStake / 10) * 10 || 50;
+          const entry = stakeMap.get(roundedStake) || { gamesCount: 0, totalHouseFee: 0, totalPool: 0 };
+          entry.gamesCount += 1;
+          entry.totalHouseFee += g.house_fee;
+          entry.totalPool += (g.prize_amount + g.house_fee);
+          stakeMap.set(roundedStake, entry);
+        }
+        const stakeBreakdown = Array.from(stakeMap.entries()).map(([stakeAmount, val]) => ({
+          stakeAmount,
+          gamesCount: val.gamesCount,
+          totalHouseFee: val.totalHouseFee,
+          totalPool: val.totalPool,
+        })).sort((a, b) => a.stakeAmount - b.stakeAmount);
+
+        let games = allGames;
         if (modeFilter !== "all") {
           games = games.filter((g) => g.mode === modeFilter);
         }
@@ -1704,6 +1826,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           },
           activeRounds: lobby.activeRounds,
           completedGames: { dataMode, ...paged },
+          totalHouseFee,
+          totalUserBalance,
+          allUsersBalances,
+          stakeBreakdown,
         });
       } catch (err) {
         console.error("Admin games error:", err);
@@ -1734,70 +1860,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
     },
   );
 
-  // 4. OTP MONITORING (Zero OTP codes or secrets returned)
-  app.get(
-    "/api/admin/otp-monitoring",
-    requireAdmin("otp:read"),
-    async (req: AdminRequest, res: Response) => {
-      try {
-        const statusFilter = String(req.query.status || "all");
-        const providerFilter = String(req.query.provider || "all");
-        const allEvents = await loadOtpEvents();
-        const vonageCfg = getVonageConfig();
 
-        const now = Date.now();
-        const requests24h = allEvents.filter(
-          (e) => now - new Date(e.created_at).getTime() <= 86_400_000,
-        ).length;
-        const verifiedCount = allEvents.filter((e) => e.status === "verified").length;
-        const failedCount = allEvents.filter((e) => e.status === "failed").length;
-        const totalRequests = allEvents.length;
-        const failureRatePercent =
-          totalRequests > 0 ? Number(((failedCount / totalRequests) * 100).toFixed(1)) : 0;
-
-        let filtered = allEvents;
-        if (statusFilter !== "all") {
-          filtered = filtered.filter((e) => e.status === statusFilter);
-        }
-        if (providerFilter !== "all") {
-          filtered = filtered.filter((e) => e.provider === providerFilter);
-        }
-
-        const dayLabels = buildLast7DaysLabels();
-        const hourlySeries: DailySeriesPoint[] = dayLabels.map((label) => ({
-          label,
-          value: allEvents.filter(
-            (e) => e.created_at.slice(5, 10) === label && e.status === "verified",
-          ).length,
-          secondaryValue: allEvents.filter(
-            (e) => e.created_at.slice(5, 10) === label && e.status === "failed",
-          ).length,
-        }));
-
-        const paged = paginate(filtered, req.query.page, req.query.pageSize);
-        return res.status(200).json({
-          dataMode,
-          providerStatus: {
-            vonageConfigured: vonageCfg.configured,
-            activeProvider: vonageCfg.configured ? "vonage" : "local_fallback",
-            brandName: vonageCfg.brandName,
-          },
-          metrics: {
-            totalRequests,
-            requests24h,
-            verifiedCount,
-            failedCount,
-            failureRatePercent,
-          },
-          hourlySeries,
-          events: { dataMode, ...paged },
-        });
-      } catch (err) {
-        console.error("Admin OTP monitoring error:", err);
-        return res.status(500).json({ error: "Failed to load OTP monitoring telemetry." });
-      }
-    },
-  );
 
   // 5. TRANSACTIONS & PAYMENT PROOFS RECONCILIATION
   app.get(
@@ -1891,20 +1954,160 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           if (txFetchErr) throw txFetchErr;
           if (!txRow) return res.status(404).json({ error: "Transaction not found." });
 
-          const wasPendingDeposit =
-            txRow.type === "deposit" &&
-            txRow.status !== "completed" &&
-            parsed.data.status === "completed";
+          const txType = String(txRow.type);
+          const prevStatus = String(txRow.status || "pending");
+          const nextStatus = parsed.data.status;
+          const txAmount = Number(txRow.amount || 0);
+          const meta = (txRow.metadata || {}) as Record<string, unknown>;
 
+          const wasPendingDeposit =
+            txType === "deposit" &&
+            prevStatus !== "completed" &&
+            nextStatus === "completed";
+
+          const isWithdrawal = txType === "withdrawal" || txType === "withdraw";
           const isWithdrawalRefund =
-            (txRow.type === "withdrawal" || txRow.type === "withdraw") &&
-            txRow.status !== "failed" &&
-            parsed.data.status === "failed";
+            isWithdrawal && prevStatus !== "failed" && nextStatus === "failed";
+          const isWithdrawalRededuct =
+            isWithdrawal && prevStatus === "failed" && nextStatus !== "failed";
+
+          const isTransfer = txType === "transfer";
+          const transferFee = Number(
+            meta.fee ?? Number((txAmount * APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT).toFixed(2)),
+          );
+          const totalTransferDeduction = Number(
+            meta.totalDeduction ?? Number((txAmount + transferFee).toFixed(2)),
+          );
+
+          if (isTransfer) {
+            if (prevStatus === "completed" && nextStatus === "pending") {
+              return res.status(400).json({
+                error: "Cannot revert an already completed transfer back to pending.",
+              });
+            }
+
+            let targetRecipientId = Number(meta.recipientId || meta.recipient_id || 0);
+            let recipientBalance = 0;
+
+            if (nextStatus === "completed" || (prevStatus === "completed" && nextStatus === "failed")) {
+              if (targetRecipientId > 0) {
+                const { data: recProf } = await ctx.supabase
+                  .from("profiles")
+                  .select("telegram_id, balance")
+                  .eq("telegram_id", targetRecipientId)
+                  .maybeSingle();
+                if (!recProf) {
+                  return res.status(404).json({ error: "Transfer recipient profile not found." });
+                }
+                recipientBalance = Number(recProf.balance || 0);
+              } else if (typeof meta.recipientUsername === "string" && meta.recipientUsername.trim()) {
+                const { data: recProf } = await ctx.supabase
+                  .from("profiles")
+                  .select("telegram_id, balance")
+                  .ilike("username", meta.recipientUsername.trim())
+                  .limit(1)
+                  .maybeSingle();
+                if (!recProf) {
+                  return res.status(404).json({ error: "Transfer recipient profile not found." });
+                }
+                targetRecipientId = Number(recProf.telegram_id);
+                recipientBalance = Number(recProf.balance || 0);
+              } else {
+                return res.status(404).json({ error: "Transfer recipient metadata missing." });
+              }
+            }
+
+            // If approving a previously failed (refunded) transfer, re-hold funds from sender
+            if (prevStatus === "failed" && nextStatus !== "failed") {
+              const { data: senderProf } = await ctx.supabase
+                .from("profiles")
+                .select("balance")
+                .eq("telegram_id", txRow.user_id)
+                .maybeSingle();
+              if (!senderProf || Number(senderProf.balance || 0) < totalTransferDeduction) {
+                return res.status(400).json({
+                  error: "Sender balance is insufficient to re-activate this transfer.",
+                });
+              }
+              await ctx.supabase
+                .from("profiles")
+                .update({
+                  balance: Number((Number(senderProf.balance) - totalTransferDeduction).toFixed(2)),
+                  updated_at: nowIso,
+                })
+                .eq("telegram_id", txRow.user_id);
+            }
+
+            // If rejecting a completed transfer, ensure recipient has funds before reversing
+            if (prevStatus === "completed" && nextStatus === "failed") {
+              if (recipientBalance < txAmount) {
+                return res.status(400).json({
+                  error: "Recipient balance is insufficient to reverse a completed transfer.",
+                });
+              }
+              await ctx.supabase
+                .from("profiles")
+                .update({
+                  balance: Number((recipientBalance - txAmount).toFixed(2)),
+                  updated_at: nowIso,
+                })
+                .eq("telegram_id", targetRecipientId);
+            }
+
+            // Approve transfer -> credit recipient
+            if (prevStatus !== "completed" && nextStatus === "completed") {
+              await ctx.supabase
+                .from("profiles")
+                .update({
+                  balance: Number((recipientBalance + txAmount).toFixed(2)),
+                  updated_at: nowIso,
+                })
+                .eq("telegram_id", targetRecipientId);
+            }
+
+            // Reject transfer -> refund held amount + fee to sender
+            if (prevStatus !== "failed" && nextStatus === "failed") {
+              const { data: senderProf } = await ctx.supabase
+                .from("profiles")
+                .select("balance")
+                .eq("telegram_id", txRow.user_id)
+                .maybeSingle();
+              if (senderProf) {
+                await ctx.supabase
+                  .from("profiles")
+                  .update({
+                    balance: Number((Number(senderProf.balance || 0) + totalTransferDeduction).toFixed(2)),
+                    updated_at: nowIso,
+                  })
+                  .eq("telegram_id", txRow.user_id);
+              }
+            }
+          }
+
+          if (isWithdrawalRededuct) {
+            const { data: prof } = await ctx.supabase
+              .from("profiles")
+              .select("balance")
+              .eq("telegram_id", txRow.user_id)
+              .maybeSingle();
+            if (!prof || Number(prof.balance || 0) < txAmount) {
+              return res.status(400).json({
+                error: "Player balance is insufficient to re-activate this withdrawal.",
+              });
+            }
+            await ctx.supabase
+              .from("profiles")
+              .update({
+                balance: Number((Number(prof.balance) - txAmount).toFixed(2)),
+                updated_at: nowIso,
+              })
+              .eq("telegram_id", txRow.user_id);
+          }
 
           const { error: updErr } = await ctx.supabase
             .from("transactions")
             .update({
-              status: parsed.data.status,
+              status: nextStatus,
               reconciled_by: req.adminUser!.email,
               reconciled_at: nowIso,
               reconciliation_note: parsed.data.note || null,
@@ -1922,7 +2125,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               await ctx.supabase
                 .from("profiles")
                 .update({
-                  balance: Number((Number(prof.balance || 0) + Number(txRow.amount || 0)).toFixed(2)),
+                  balance: Number((Number(prof.balance || 0) + txAmount).toFixed(2)),
                   has_deposited: true,
                   updated_at: nowIso,
                 })
@@ -1940,7 +2143,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               await ctx.supabase
                 .from("profiles")
                 .update({
-                  balance: Number((Number(prof.balance || 0) + Number(txRow.amount || 0)).toFixed(2)),
+                  balance: Number((Number(prof.balance || 0) + txAmount).toFixed(2)),
                   updated_at: nowIso,
                 })
                 .eq("telegram_id", txRow.user_id);
@@ -1948,13 +2151,12 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           }
 
           // Cross-sync matching payment proof if external_ref matches
-          const meta = (txRow.metadata || {}) as Record<string, unknown>;
           const ref = (txRow.external_ref as string) || (meta.refId as string) || "";
-          if (txRow.type === "deposit" && ref && (parsed.data.status === "completed" || parsed.data.status === "failed")) {
+          if (txType === "deposit" && ref && (nextStatus === "completed" || nextStatus === "failed")) {
             await ctx.supabase
               .from("payment_proofs")
               .update({
-                status: parsed.data.status === "completed" ? "approved" : "rejected",
+                status: nextStatus === "completed" ? "approved" : "rejected",
                 reviewed_by: req.adminUser!.email,
                 reviewed_at: nowIso,
               })
@@ -1967,17 +2169,92 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           if (!tx) return res.status(404).json({ error: "Transaction not found." });
 
           const txType = String(tx.type);
+          const prevStatus = String(tx.status || "pending");
+          const nextStatus = parsed.data.status;
           const txAmount = Number(tx.amount || 0);
+          const meta = (tx.metadata || {}) as Record<string, unknown>;
+
           const wasPendingDeposit =
             txType === "deposit" &&
-            tx.status !== "completed" &&
-            parsed.data.status === "completed";
+            prevStatus !== "completed" &&
+            nextStatus === "completed";
+          const isWithdrawal = txType === "withdrawal" || txType === "withdraw";
           const isWithdrawalRefund =
-            (txType === "withdrawal" || txType === "withdraw") &&
-            tx.status !== "failed" &&
-            parsed.data.status === "failed";
+            isWithdrawal && prevStatus !== "failed" && nextStatus === "failed";
+          const isWithdrawalRededuct =
+            isWithdrawal && prevStatus === "failed" && nextStatus !== "failed";
 
-          tx.status = parsed.data.status;
+          const isTransfer = txType === "transfer";
+          const transferFee = Number(
+            meta.fee ?? Number((txAmount * APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT).toFixed(2)),
+          );
+          const totalTransferDeduction = Number(
+            meta.totalDeduction ?? Number((txAmount + transferFee).toFixed(2)),
+          );
+
+          if (isTransfer) {
+            if (prevStatus === "completed" && nextStatus === "pending") {
+              return res.status(400).json({
+                error: "Cannot revert an already completed transfer back to pending.",
+              });
+            }
+
+            const targetRecipientId = Number(meta.recipientId || meta.recipient_id || 0);
+            const targetRecipientName = String(
+              meta.recipientUsername || tx.recipient_username || "",
+            ).trim().toLowerCase();
+
+            const recProf =
+              targetRecipientId > 0
+                ? ctx.localProfiles.find((p) => p.telegram_id === targetRecipientId)
+                : ctx.localProfiles.find((p) => p.username.toLowerCase() === targetRecipientName);
+
+            if ((nextStatus === "completed" || (prevStatus === "completed" && nextStatus === "failed")) && !recProf) {
+              return res.status(404).json({ error: "Transfer recipient profile not found." });
+            }
+
+            const senderProf = ctx.localProfiles.find(
+              (p) => p.telegram_id === Number(tx.user_id),
+            );
+
+            if (prevStatus === "failed" && nextStatus !== "failed") {
+              if (!senderProf || senderProf.balance < totalTransferDeduction) {
+                return res.status(400).json({
+                  error: "Sender balance is insufficient to re-activate this transfer.",
+                });
+              }
+              senderProf.balance = Number((senderProf.balance - totalTransferDeduction).toFixed(2));
+            }
+
+            if (prevStatus === "completed" && nextStatus === "failed" && recProf) {
+              if (recProf.balance < txAmount) {
+                return res.status(400).json({
+                  error: "Recipient balance is insufficient to reverse a completed transfer.",
+                });
+              }
+              recProf.balance = Number((recProf.balance - txAmount).toFixed(2));
+            }
+
+            if (prevStatus !== "completed" && nextStatus === "completed" && recProf) {
+              recProf.balance = Number((recProf.balance + txAmount).toFixed(2));
+            }
+
+            if (prevStatus !== "failed" && nextStatus === "failed" && senderProf) {
+              senderProf.balance = Number((senderProf.balance + totalTransferDeduction).toFixed(2));
+            }
+          }
+
+          if (isWithdrawalRededuct) {
+            const prof = ctx.localProfiles.find((p) => p.telegram_id === Number(tx.user_id));
+            if (!prof || prof.balance < txAmount) {
+              return res.status(400).json({
+                error: "Player balance is insufficient to re-activate this withdrawal.",
+              });
+            }
+            prof.balance = Number((prof.balance - txAmount).toFixed(2));
+          }
+
+          tx.status = nextStatus;
           tx.reconciled_by = req.adminUser!.email;
           tx.reconciled_at = nowIso;
           tx.reconciliation_note = parsed.data.note || "";
@@ -2001,16 +2278,15 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             }
           }
 
-          const meta = (tx.metadata || {}) as Record<string, unknown>;
           const ref = (tx.external_ref as string) || (meta.refId as string) || "";
-          if (txType === "deposit" && ref && (parsed.data.status === "completed" || parsed.data.status === "failed")) {
+          if (txType === "deposit" && ref && (nextStatus === "completed" || nextStatus === "failed")) {
             ctx.localPaymentProofs.forEach((p) => {
               if (
                 Number(p.user_id) === Number(tx.user_id) &&
                 p.ref_id === ref &&
                 p.status === "pending"
               ) {
-                p.status = parsed.data.status === "completed" ? "approved" : "rejected";
+                p.status = nextStatus === "completed" ? "approved" : "rejected";
                 p.reviewed_by = req.adminUser!.email;
                 p.reviewed_at = nowIso;
               }
@@ -2459,7 +2735,6 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           });
         }
 
-        const vonageCfg = getVonageConfig();
         return res.status(200).json({
           dataMode,
           currentAdmin: req.adminUser!,
@@ -2471,7 +2746,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               ctx.supabaseAnonKey && ctx.supabaseAnonKey !== "your_supabase_anon_key",
             ),
             supabaseServiceRoleConfigured: ctx.isSupabaseReady,
-            vonageVerifyConfigured: vonageCfg.configured,
+            vonageVerifyConfigured: false,
             geminiServerConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
             adminSessionSecretConfigured: Boolean(
               process.env.ADMIN_SESSION_SECRET &&
@@ -2674,9 +2949,18 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
     },
   );
 
-  // Harden /api/sql/execute behind server-verified admin authentication
-  app.post("/api/sql/execute", requireAdmin("settings:write"), async (req: AdminRequest, res: Response) => {
+  // Harden /api/sql/execute behind server-verified Owner & Admin authentication
+  app.post("/api/sql/execute", requireAdmin("games:read"), async (req: AdminRequest, res: Response) => {
     try {
+      if (
+        !req.adminUser ||
+        !isAuthorizedAdminOrOwner(req.adminUser.email, req.adminUser.phone) ||
+        (req.adminUser.role !== "super_admin" && req.adminUser.role !== "admin")
+      ) {
+        return res.status(403).json({
+          error: "SQL Admin is restricted to Owner and Admin accounts only.",
+        });
+      }
       const { query } = req.body as { query?: string };
       if (!query || !query.trim()) {
         return res.status(400).json({ error: "Query is required" });

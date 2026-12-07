@@ -35,12 +35,15 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
       <div className="space-y-6">
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="bg-white rounded-2xl border border-slate-200 p-6 h-32 animate-pulse" />
+            <div
+              key={i}
+              className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 h-32 animate-pulse"
+            />
           ))}
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 h-72 animate-pulse" />
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 h-72 animate-pulse" />
+          <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 h-72 animate-pulse" />
+          <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 h-72 animate-pulse" />
         </div>
       </div>
     );
@@ -48,15 +51,15 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
 
   if (error && !data) {
     return (
-      <div className="bg-white rounded-2xl border border-red-200 p-6 text-slate-900 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 text-sm text-red-700 font-medium">
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-red-200 dark:border-red-500/30 p-6 text-slate-900 dark:text-white flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 text-sm text-red-700 dark:text-red-400 font-medium">
           <AlertCircle className="w-5 h-5 shrink-0" />
           <span>{error}</span>
         </div>
         <button
           type="button"
           onClick={() => void loadOverview()}
-          className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 whitespace-nowrap"
+          className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-[#FACC15] text-white dark:text-[#0A1628] text-xs font-semibold hover:bg-slate-800 dark:hover:bg-yellow-400 whitespace-nowrap"
         >
           Retry
         </button>
@@ -72,8 +75,10 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-white tracking-tight">Operations Overview</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Operations Overview
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Live player acquisition, 59-second Bingo lobby activity, financial liquidity, and service health.
           </p>
         </div>
@@ -93,16 +98,16 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
         <button
           type="button"
           onClick={() => onNavigate("users")}
-          className="bg-white rounded-2xl border border-slate-200 p-5 text-left hover:border-yellow-400 transition-colors cursor-pointer"
+          className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-left hover:border-yellow-400 dark:hover:border-yellow-400/70 transition-colors cursor-pointer"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
             <span>Registered Users</span>
-            <Users className="w-4 h-4 text-slate-400" />
+            <Users className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums mt-2">
+          <div className="text-2xl font-extrabold text-slate-900 dark:text-white font-mono tabular-nums mt-2">
             {kpis.totalUsers.toLocaleString()}
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
             +{kpis.newSignups24h} today · +{kpis.newSignups7d} last 7d
           </div>
         </button>
@@ -110,16 +115,16 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
         <button
           type="button"
           onClick={() => onNavigate("games")}
-          className="bg-white rounded-2xl border border-slate-200 p-5 text-left hover:border-yellow-400 transition-colors cursor-pointer"
+          className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-left hover:border-yellow-400 dark:hover:border-yellow-400/70 transition-colors cursor-pointer"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
             <span>Active & Completed Games</span>
-            <Gamepad2 className="w-4 h-4 text-slate-400" />
+            <Gamepad2 className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums mt-2">
+          <div className="text-2xl font-extrabold text-slate-900 dark:text-white font-mono tabular-nums mt-2">
             {kpis.activePlayingRounds} Live · {kpis.totalCompletedGames} Total
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
             {kpis.activeLobbyPlayers} players queued in 59s lobby
           </div>
         </button>
@@ -127,16 +132,16 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
         <button
           type="button"
           onClick={() => onNavigate("transactions")}
-          className="bg-white rounded-2xl border border-slate-200 p-5 text-left hover:border-yellow-400 transition-colors cursor-pointer"
+          className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-left hover:border-yellow-400 dark:hover:border-yellow-400/70 transition-colors cursor-pointer"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
             <span>Deposits & House Revenue</span>
-            <Wallet className="w-4 h-4 text-slate-400" />
+            <Wallet className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums mt-2">
+          <div className="text-2xl font-extrabold text-slate-900 dark:text-white font-mono tabular-nums mt-2">
             {kpis.totalDepositVolume.toLocaleString()} ETB
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
             20% House Fee: {kpis.houseRevenueTotal.toLocaleString()} ETB ·{" "}
             {kpis.pendingTransactionsCount} pending
           </div>
@@ -145,16 +150,16 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
         <button
           type="button"
           onClick={() => onNavigate("otp")}
-          className="bg-white rounded-2xl border border-slate-200 p-5 text-left hover:border-yellow-400 transition-colors cursor-pointer"
+          className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-left hover:border-yellow-400 dark:hover:border-yellow-400/70 transition-colors cursor-pointer"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
             <span>OTP & Bonus Liability</span>
-            <ShieldCheck className="w-4 h-4 text-slate-400" />
+            <ShieldCheck className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono tabular-nums mt-2">
+          <div className="text-2xl font-extrabold text-slate-900 dark:text-white font-mono tabular-nums mt-2">
             {kpis.otpRequests24h} OTPs (24h)
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
             Failure rate: {kpis.otpFailureRate24h}% · Bonus wallet:{" "}
             {kpis.bonusLiabilityTotal.toLocaleString()} ETB
           </div>
@@ -185,27 +190,38 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
       {/* Service Health + Recent Activity */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Service Health */}
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 text-slate-900">
+        <div className="lg:col-span-5 bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-slate-900 dark:text-slate-100 transition-colors">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Service Health</h3>
-              <p className="text-xs text-slate-500">Server-checked integration status</p>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Service Health
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Server-checked integration status
+              </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate("settings")}
-              className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline"
+              className="text-xs font-semibold text-slate-700 hover:text-slate-900 dark:text-sky-400 dark:hover:text-sky-300 underline"
             >
               Configure
             </button>
           </div>
 
-          <div className="divide-y divide-slate-200">
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
             {data.serviceHealth.map((svc) => (
-              <div key={svc.id} className="py-3.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3">
+              <div
+                key={svc.id}
+                className="py-3.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
+              >
                 <div className="min-w-0">
-                  <div className="text-sm font-semibold text-slate-900">{svc.name}</div>
-                  <div className="text-xs text-slate-500 mt-0.5">{svc.detail}</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {svc.name}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {svc.detail}
+                  </div>
                 </div>
                 <StatusLabel
                   tone={
@@ -223,38 +239,47 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
         </div>
 
         {/* Recent Activity */}
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 text-slate-900">
+        <div className="lg:col-span-7 bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-slate-900 dark:text-slate-100 transition-colors">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-base font-bold text-slate-900">Recent Operational Activity</h3>
-              <p className="text-xs text-slate-500">Latest deposits, Bingo rounds, and admin actions</p>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Recent Operational Activity
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Latest deposits, Bingo rounds, and admin actions
+              </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate("audit")}
-              className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline"
+              className="text-xs font-semibold text-slate-700 hover:text-slate-900 dark:text-sky-400 dark:hover:text-sky-300 underline"
             >
               Audit Logs
             </button>
           </div>
 
           {data.recentActivity.length === 0 ? (
-            <div className="py-10 text-center text-xs text-slate-500">
+            <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
               No recent activity recorded yet.
             </div>
           ) : (
-            <div className="divide-y divide-slate-200">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
               {data.recentActivity.map((item) => (
-                <div key={item.id} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-4">
+                <div
+                  key={item.id}
+                  className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-4"
+                >
                   <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-900 truncate">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                       {item.title}
                     </div>
-                    <div className="text-xs text-slate-500 truncate mt-0.5">{item.detail}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {item.detail}
+                    </div>
                   </div>
                   <div className="text-right shrink-0">
                     <StatusLabel tone={item.status} label={item.category} />
-                    <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
+                    <div className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-0.5">
                       {new Date(item.timestamp).toLocaleTimeString([], {
                         hour: "2-digit",
                         minute: "2-digit",

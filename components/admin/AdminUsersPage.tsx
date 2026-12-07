@@ -107,14 +107,16 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-xl font-bold text-white tracking-tight">Player Accounts</h2>
-        <p className="text-xs text-slate-400 mt-0.5">
+        <h2 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+          Player Accounts
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
           Search users by username, phone, or 5-digit referral ID. Inspect bonus withdrawal progress (2 wins after deposit) and moderate accounts.
         </p>
       </div>
 
       {/* Filters Card */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 text-slate-900 flex flex-wrap items-center gap-3">
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-4 text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-3 transition-colors">
         <div className="relative flex-1 min-w-[220px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
@@ -125,7 +127,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
               setPage(1);
             }}
             placeholder="Search username, +251 phone, or 5-digit ID..."
-            className="w-full h-10 pl-10 pr-3 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-900"
+            className="w-full h-10 pl-10 pr-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1628] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-slate-900 dark:focus:border-yellow-400"
           />
         </div>
 
@@ -135,7 +137,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
             setStatusFilter(e.target.value);
             setPage(1);
           }}
-          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+          className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0A1628]"
         >
           <option value="all">All Statuses</option>
           <option value="active">Active</option>
@@ -149,7 +151,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
             setVerifiedFilter(e.target.value);
             setPage(1);
           }}
-          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+          className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0A1628]"
         >
           <option value="all">Phone: All</option>
           <option value="verified">Phone Verified</option>
@@ -162,7 +164,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
             setDepositedFilter(e.target.value);
             setPage(1);
           }}
-          className="h-10 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 bg-white"
+          className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0A1628]"
         >
           <option value="all">Deposits: All</option>
           <option value="yes">Deposited</option>
@@ -171,17 +173,17 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
       </div>
 
       {error && (
-        <div className="bg-red-50 border border-red-200 rounded-xl p-4 text-xs text-red-700 font-medium">
+        <div className="bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-500/30 rounded-xl p-4 text-xs text-red-700 dark:text-red-300 font-medium">
           {error}
         </div>
       )}
 
       {/* Users Table Card */}
-      <div className="bg-white rounded-2xl border border-slate-200 text-slate-900 overflow-hidden">
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 overflow-hidden transition-colors">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B1526] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <th className="py-3.5 px-5">User / 5-Digit ID</th>
                 <th className="py-3.5 px-4">Phone Verification</th>
                 <th className="py-3.5 px-4 text-right">Main / Bonus (ETB)</th>
@@ -191,32 +193,37 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                 <th className="py-3.5 px-5 text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200 text-sm">
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
               {loading && !data ? (
                 [1, 2, 3, 4].map((row) => (
                   <tr key={row}>
                     <td colSpan={7} className="py-4 px-5">
-                      <div className="h-5 bg-slate-100 rounded animate-pulse" />
+                      <div className="h-5 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : !data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
+                  <td colSpan={7} className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
                     No players matched the selected filters.
                   </td>
                 </tr>
               ) : (
                 data.items.map((u) => (
-                  <tr key={u.id} className="hover:bg-slate-50/80 transition-colors">
+                  <tr
+                    key={u.id}
+                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors"
+                  >
                     <td className="py-3.5 px-5">
-                      <div className="font-semibold text-slate-900">{u.username}</div>
-                      <div className="text-xs font-mono tabular-nums text-slate-500">
+                      <div className="font-semibold text-slate-900 dark:text-white">
+                        {u.username}
+                      </div>
+                      <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                         ID: {u.referral_id}
                       </div>
                     </td>
                     <td className="py-3.5 px-4">
-                      <div className="font-mono text-xs text-slate-700 tabular-nums">
+                      <div className="font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
                         {u.phone || "Not linked"}
                       </div>
                       <StatusLabel
@@ -225,22 +232,22 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                       />
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono tabular-nums">
-                      <div className="font-semibold text-slate-900">
+                      <div className="font-semibold text-slate-900 dark:text-white">
                         {u.balance.toLocaleString()}
                       </div>
-                      <div className="text-xs text-slate-500">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
                         +{u.bonus_balance.toLocaleString()} bonus
                       </div>
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono tabular-nums text-xs">
-                      <span className="font-semibold text-slate-900">
+                      <span className="font-semibold text-slate-900 dark:text-white">
                         {u.games_won_after_deposit} / 2
                       </span>
-                      <div className="text-slate-500">
+                      <div className="text-slate-500 dark:text-slate-400">
                         {u.has_deposited ? "Deposited" : "No deposit"}
                       </div>
                     </td>
-                    <td className="py-3.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                    <td className="py-3.5 px-4 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       {new Date(u.created_at).toLocaleDateString()}
                     </td>
                     <td className="py-3.5 px-4">
@@ -267,7 +274,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                           setActionMsg(null);
                           setConfirmDeleteId(null);
                         }}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1628] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                       >
                         Inspect
                       </button>
@@ -297,21 +304,23 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
           onClick={() => setSelectedUser(null)}
         >
           <div
-            className="w-full max-w-md h-full bg-white text-slate-900 p-6 overflow-y-auto shadow-2xl flex flex-col justify-between"
+            className="w-full max-w-md h-full bg-white dark:bg-[#0F1D32] text-slate-900 dark:text-slate-100 border-l border-slate-200 dark:border-slate-800 p-6 overflow-y-auto shadow-2xl flex flex-col justify-between transition-colors"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="space-y-6">
-              <div className="flex items-start justify-between border-b border-slate-200 pb-4">
+              <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900">{selectedUser.username}</h3>
-                  <p className="text-xs font-mono text-slate-500 mt-0.5">
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {selectedUser.username}
+                  </h3>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                     Referral ID: {selectedUser.referral_id} · DB ID: {selectedUser.id}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedUser(null)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:text-white dark:hover:bg-slate-800"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -319,60 +328,60 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
 
               <div className="grid grid-cols-2 gap-4 text-sm">
                 <div>
-                  <div className="text-xs text-slate-500">Main Balance</div>
-                  <div className="font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Main Balance</div>
+                  <div className="font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
                     {selectedUser.balance.toLocaleString()} ETB
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Bonus Balance</div>
-                  <div className="font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Bonus Balance</div>
+                  <div className="font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
                     {selectedUser.bonus_balance.toLocaleString()} ETB
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Games Played / Won</div>
-                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Games Played / Won</div>
+                  <div className="font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                     {selectedUser.games_played} / {selectedUser.games_won}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Bonus Withdrawal Rule</div>
-                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Bonus Withdrawal Rule</div>
+                  <div className="font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                     {selectedUser.has_deposited ? "Deposited" : "No Deposit"} ·{" "}
                     {selectedUser.games_won_after_deposit}/2 wins
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Referrals Invited</div>
-                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Referrals Invited</div>
+                  <div className="font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                     {selectedUser.referrals_count} users
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Phone</div>
-                  <div className="font-semibold font-mono tabular-nums mt-0.5">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Phone</div>
+                  <div className="font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                     {selectedUser.phone || "N/A"}
                   </div>
                 </div>
               </div>
 
               {canWrite ? (
-                <div className="border-t border-slate-200 pt-5 space-y-5">
+                <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-5">
                   {actionMsg && (
-                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs font-semibold text-emerald-700">
+                    <div className="bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-500/30 rounded-xl px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                       {actionMsg}
                     </div>
                   )}
 
                   {/* Wallet & Bonus Adjustment */}
-                  <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
-                    <div className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                  <div className="space-y-3 bg-slate-50 dark:bg-[#0A1628] border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                       Wallet & Bonus Adjustment
                     </div>
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                           Main Delta (+/- ETB)
                         </label>
                         <input
@@ -381,11 +390,11 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                           value={balanceDelta}
                           onChange={(e) => setBalanceDelta(e.target.value)}
                           placeholder="+100 or -50"
-                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono bg-white"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-mono bg-white dark:bg-[#0F1D32] text-slate-900 dark:text-white"
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                           Bonus Delta (+/- ETB)
                         </label>
                         <input
@@ -394,7 +403,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                           value={bonusDelta}
                           onChange={(e) => setBonusDelta(e.target.value)}
                           placeholder="+25"
-                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono bg-white"
+                          className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-mono bg-white dark:bg-[#0F1D32] text-slate-900 dark:text-white"
                         />
                       </div>
                     </div>
@@ -403,9 +412,9 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                       value={adjNote}
                       onChange={(e) => setAdjNote(e.target.value)}
                       placeholder="Adjustment reason (shown in audit & player ledger)"
-                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs bg-white"
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs bg-white dark:bg-[#0F1D32] text-slate-900 dark:text-white"
                     />
-                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={markDeposited}
@@ -435,14 +444,14 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                         setBonusDelta("");
                         setAdjNote("");
                       }}
-                      className="w-full py-2 px-4 rounded-xl bg-[#0A1628] text-white text-xs font-bold hover:bg-slate-800 disabled:opacity-50"
+                      className="w-full py-2 px-4 rounded-xl bg-[#0A1628] dark:bg-[#FACC15] text-white dark:text-[#0A1628] text-xs font-bold hover:bg-slate-800 dark:hover:bg-yellow-400 disabled:opacity-50 cursor-pointer"
                     >
                       Apply Balance Update
                     </button>
                   </div>
 
                   <div className="space-y-2">
-                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                       Moderation & Verification Actions
                     </div>
                     <div className="grid grid-cols-1 gap-2">
@@ -454,9 +463,9 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                             phone_verified: !selectedUser.phone_verified,
                           })
                         }
-                        className="w-full py-2.5 px-4 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center justify-center gap-2"
+                        className="w-full py-2.5 px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-center gap-2 cursor-pointer"
                       >
-                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                        <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                         {selectedUser.phone_verified
                           ? "Mark Phone Unverified"
                           : "Verify Player Phone"}
@@ -471,7 +480,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                               account_status: "active",
                             })
                           }
-                          className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 flex items-center justify-center gap-2"
+                          className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 flex items-center justify-center gap-2 cursor-pointer"
                         >
                           <UserCheck className="w-4 h-4" />
                           Restore Active Status
@@ -487,7 +496,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                               account_status: "flagged",
                             })
                           }
-                          className="w-full py-2.5 px-4 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 flex items-center justify-center gap-2"
+                          className="w-full py-2.5 px-4 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 flex items-center justify-center gap-2 cursor-pointer"
                         >
                           <AlertTriangle className="w-4 h-4" />
                           Flag Account for Review
@@ -503,7 +512,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                               account_status: "suspended",
                             })
                           }
-                          className="w-full py-2.5 px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 flex items-center justify-center gap-2"
+                          className="w-full py-2.5 px-4 rounded-xl bg-red-600 text-white text-xs font-semibold hover:bg-red-700 flex items-center justify-center gap-2 cursor-pointer"
                         >
                           <Ban className="w-4 h-4" />
                           Suspend Account
@@ -511,7 +520,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                       )}
 
                       {admin.role === "super_admin" && (
-                        <div className="pt-2 border-t border-slate-200 mt-1">
+                        <div className="pt-2 border-t border-slate-200 dark:border-slate-800 mt-1">
                           {confirmDeleteId === selectedUser.telegram_id ? (
                             <div className="flex items-center gap-2">
                               <button
@@ -542,7 +551,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteId(null)}
-                                className="py-2 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                                className="py-2 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
                                 Cancel
                               </button>
@@ -552,7 +561,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                               type="button"
                               disabled={mutatingId === selectedUser.telegram_id}
                               onClick={() => setConfirmDeleteId(selectedUser.telegram_id)}
-                              className="w-full py-2 px-4 rounded-xl border border-red-200 text-red-700 text-xs font-semibold hover:bg-red-50 flex items-center justify-center gap-2"
+                              className="w-full py-2 px-4 rounded-xl border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 text-xs font-semibold hover:bg-red-50 dark:hover:bg-red-500/10 flex items-center justify-center gap-2 cursor-pointer"
                             >
                               <Trash2 className="w-4 h-4" />
                               Delete Account Permanently
@@ -564,7 +573,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                   </div>
                 </div>
               ) : (
-                <div className="border-t border-slate-200 pt-4 text-xs text-slate-500">
+                <div className="border-t border-slate-200 dark:border-slate-800 pt-4 text-xs text-slate-500 dark:text-slate-400">
                   Read-only role: you need <code className="font-mono">users:write</code> permission to modify account statuses.
                 </div>
               )}

@@ -34,6 +34,7 @@ export type AdminDataMode = "supabase_live" | "local_demo";
 export interface AdminSessionUser {
   id: string;
   email: string;
+  phone?: string;
   fullName: string;
   role: AdminRole;
   permissions: AdminPermission[];
@@ -156,6 +157,10 @@ export interface AdminGamesResponse {
   };
   activeRounds: AdminActiveRoundItem[];
   completedGames: PaginatedResponse<AdminCompletedGameItem>;
+  totalHouseFee: number;
+  totalUserBalance: number;
+  allUsersBalances: Array<{ telegram_id: number; username: string; balance: number; bonus_balance: number }>;
+  stakeBreakdown: Array<{ stakeAmount: number; gamesCount: number; totalHouseFee: number; totalPool: number }>;
 }
 
 export interface AdminOtpEventItem {

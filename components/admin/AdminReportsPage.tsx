@@ -61,8 +61,10 @@ const AdminReportsPage: React.FC = () => {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-white tracking-tight">Operational Reports</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Operational Reports
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Filter platform datasets by date range and export sanitized CSV reports for reconciliation & audits.
           </p>
         </div>
@@ -78,9 +80,9 @@ const AdminReportsPage: React.FC = () => {
       </div>
 
       {/* Controls */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 text-slate-900 flex flex-wrap items-end gap-4">
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-4 text-slate-900 dark:text-slate-100 flex flex-wrap items-end gap-4 transition-colors">
         <div>
-          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
             Report Dataset
           </label>
           <select
@@ -88,7 +90,7 @@ const AdminReportsPage: React.FC = () => {
             onChange={(e) =>
               setReportType(e.target.value as "financial" | "users" | "games" | "otp")
             }
-            className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 bg-white"
+            className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-white dark:bg-[#0A1628]"
           >
             <option value="financial">Financial Transactions</option>
             <option value="users">Registered Players</option>
@@ -98,7 +100,7 @@ const AdminReportsPage: React.FC = () => {
         </div>
 
         <div>
-          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
             From Date
           </label>
           <div className="relative">
@@ -108,13 +110,13 @@ const AdminReportsPage: React.FC = () => {
               value={dateFrom}
               max={dateTo}
               onChange={(e) => setDateFrom(e.target.value)}
-              className="pl-8 pr-3 py-2 rounded-xl border border-slate-300 text-xs font-mono text-slate-800 bg-white"
+              className="pl-8 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100 bg-white dark:bg-[#0A1628] dark:[color-scheme:dark]"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
             To Date
           </label>
           <div className="relative">
@@ -124,7 +126,7 @@ const AdminReportsPage: React.FC = () => {
               value={dateTo}
               min={dateFrom}
               onChange={(e) => setDateTo(e.target.value)}
-              className="pl-8 pr-3 py-2 rounded-xl border border-slate-300 text-xs font-mono text-slate-800 bg-white"
+              className="pl-8 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100 bg-white dark:bg-[#0A1628] dark:[color-scheme:dark]"
             />
           </div>
         </div>
@@ -133,7 +135,7 @@ const AdminReportsPage: React.FC = () => {
           type="button"
           onClick={() => void loadReport()}
           disabled={loading}
-          className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+          className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-[#FACC15] hover:bg-slate-800 dark:hover:bg-yellow-400 text-white dark:text-[#0A1628] text-xs font-semibold dark:font-bold inline-flex items-center gap-2 cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           Run Query
@@ -141,7 +143,7 @@ const AdminReportsPage: React.FC = () => {
       </div>
 
       {error && (
-        <div className="bg-white rounded-2xl border border-red-200 p-4 text-sm text-red-700 flex items-center gap-2">
+        <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-red-200 dark:border-red-500/30 p-4 text-sm text-red-700 dark:text-red-300 flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
         </div>
@@ -153,10 +155,12 @@ const AdminReportsPage: React.FC = () => {
           {summaryEntries.map(([key, val]) => (
             <div
               key={key}
-              className="bg-white rounded-2xl border border-slate-200 p-5 text-slate-900"
+              className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-slate-900 dark:text-slate-100 transition-colors"
             >
-              <div className="text-xs font-semibold text-slate-500">{key.replace(/_/g, " ")}</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums mt-2 text-slate-900">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                {key.replace(/_/g, " ")}
+              </div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums mt-2 text-slate-900 dark:text-white">
                 {typeof val === "number" ? val.toLocaleString() : val}
               </div>
             </div>
@@ -165,13 +169,13 @@ const AdminReportsPage: React.FC = () => {
       )}
 
       {/* Preview Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden text-slate-900">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100 transition-colors">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <FileSpreadsheet className="w-4 h-4 text-slate-500" />
-            <h3 className="text-sm font-bold text-slate-900">Report Preview</h3>
+            <FileSpreadsheet className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Report Preview</h3>
           </div>
-          <span className="text-xs text-slate-500 tabular-nums">
+          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {report?.rows.length ?? 0} rows ({dateFrom} to {dateTo})
           </span>
         </div>
@@ -179,7 +183,7 @@ const AdminReportsPage: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1526] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {(report?.columns || []).map((col) => (
                   <th key={col} className="py-3.5 px-4 whitespace-nowrap">
                     {col.replace(/_/g, " ")}
@@ -187,10 +191,10 @@ const AdminReportsPage: React.FC = () => {
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {loading && !report ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                  <td colSpan={6} className="py-12 text-center text-slate-400 dark:text-slate-500">
                     Generating report...
                   </td>
                 </tr>
@@ -198,16 +202,22 @@ const AdminReportsPage: React.FC = () => {
                 <tr>
                   <td
                     colSpan={Math.max(1, report?.columns.length || 1)}
-                    className="py-12 text-center text-slate-500"
+                    className="py-12 text-center text-slate-500 dark:text-slate-400"
                   >
                     No records found inside {dateFrom} – {dateTo}.
                   </td>
                 </tr>
               ) : (
                 report.rows.slice(0, 100).map((row, idx) => (
-                  <tr key={idx} className="hover:bg-slate-50/80">
+                  <tr
+                    key={idx}
+                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors"
+                  >
                     {report.columns.map((col) => (
-                      <td key={col} className="py-3 px-4 font-mono text-slate-800 whitespace-nowrap">
+                      <td
+                        key={col}
+                        className="py-3 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap"
+                      >
                         {String(row[col] ?? "-")}
                       </td>
                     ))}

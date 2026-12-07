@@ -18,14 +18,7 @@ interface MethodButtonProps {
   id: PaymentMethod;
   selected: boolean;
   onClick: (id: PaymentMethod) => void;
-  logoUrl: string;
 }
-
-const LOGOS: Record<PaymentMethod, string> = {
-  telebirr:
-    "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/4a/6c/2e/4a6c2e37-122e-130f-2169-2810c9d94944/AppIcon-0-0-1x_U007emarketing-0-5-0-85-220.png/512x512bb.jpg",
-  cbe: "https://is1-ssl.mzstatic.com/image/thumb/Purple126/v4/f2/86/81/f286810c-300c-7703-e820-221614972e25/AppIcon-0-0-1x_U007emarketing-0-0-0-7-0-0-sRGB-0-0-0-GLES2_U002c0-512MB-85-220-0-0.png/512x512bb.jpg",
-};
 
 const DepositGuide: React.FC<{ method: PaymentMethod; lang: Language }> = ({
   method,
@@ -94,24 +87,30 @@ const MethodButton: React.FC<MethodButtonProps> = ({
   id,
   selected,
   onClick,
-  logoUrl,
 }) => {
   const isSelectedStyle = selected
-    ? "border-hb-gold ring-2 ring-hb-gold/50 bg-[#121212]"
-    : "border-hb-border bg-[#121212] hover:border-hb-muted opacity-60 hover:opacity-100";
+    ? "border-hb-gold ring-2 ring-hb-gold/40 bg-[#121212] shadow-[0_6px_20px_rgba(255,215,0,0.18)]"
+    : "border-hb-border bg-[#121212] hover:border-hb-muted opacity-70 hover:opacity-100";
 
   return (
     <button
+      type="button"
       onClick={() => onClick(id)}
-      className={`relative aspect-square rounded-2xl border-2 transition-all group shadow-sm active:scale-95 flex items-center justify-center p-2 overflow-hidden ${isSelectedStyle}`}
+      className={`relative h-16 rounded-2xl border-2 transition-all active:scale-95 flex items-center justify-center px-4 overflow-hidden cursor-pointer ${isSelectedStyle}`}
     >
-      <img
-        src={logoUrl}
-        alt={id}
-        className="w-full h-full object-contain rounded-xl"
-      />
+      {id === "telebirr" ? (
+        <span className="text-[19px] font-black tracking-tight italic select-none">
+          <span className="text-sky-400">tele</span>
+          <span className="text-emerald-400">birr</span>
+        </span>
+      ) : (
+        <span className="text-[18px] font-black tracking-tight uppercase select-none">
+          <span className="text-fuchsia-400">CBE</span>{" "}
+          <span className="text-amber-300">Birr</span>
+        </span>
+      )}
       {selected && (
-        <div className="absolute top-1 right-1 w-4 h-4 bg-hb-gold rounded-full flex items-center justify-center shadow-md">
+        <div className="absolute top-1.5 right-1.5 w-4 h-4 bg-hb-gold rounded-full flex items-center justify-center shadow-md">
           <i className="fas fa-check text-[8px] text-hb-blueblack"></i>
         </div>
       )}
@@ -134,8 +133,6 @@ const WalletView: React.FC<WalletViewProps> = ({
   const [refId, setRefId] = useState("");
   const [selectedMethod, setSelectedMethod] =
     useState<PaymentMethod>("telebirr");
-  const [showMethods, setShowMethods] = useState(false);
-  const [showWithdrawMethods, setShowWithdrawMethods] = useState(false);
   const [recipientUsername, setRecipientUsername] = useState("");
   const [verifiedRecipient, setVerifiedRecipient] = useState<{
     username: string;
@@ -340,7 +337,7 @@ const WalletView: React.FC<WalletViewProps> = ({
           accountHolder: type === "withdraw" ? accountHolder.trim() : undefined,
           recipientUsername: recipientUsername.trim(),
           recipientIdentifier: recipientUsername.trim(),
-          status: type === "deposit" ? "pending" : "completed",
+          status: "pending",
         }),
       });
 
@@ -352,13 +349,12 @@ const WalletView: React.FC<WalletViewProps> = ({
         : Math.random().toString(36).slice(2, 11);
 
       if (type === "deposit") {
-        const isCredited = Boolean(result.credited);
         setLocalOptimisticTxs((prev) => [
           {
             id: serverTxId,
             type,
             amount: val,
-            status: isCredited ? "completed" : "pending",
+            status: "pending",
             payment_provider: providerName,
             external_ref: refId.trim(),
             created_at: new Date().toISOString(),
@@ -366,31 +362,20 @@ const WalletView: React.FC<WalletViewProps> = ({
           },
           ...prev,
         ]);
-        if (isCredited) {
-          setUser((prev) => ({
-            ...prev,
-            balance:
-              typeof result.balance === "number"
-                ? result.balance
-                : prev.balance + val,
-            has_deposited: true,
-          }));
-          showWalletNotice("success", `${val} ${t("etb")} — ${t("done")}`);
-        } else {
-          showWalletNotice("success", `${t("verifying")} (${refId.trim()})`);
-        }
+        showWalletNotice("success", `${t("pendingStatus")} — ${t("verifying")} (${refId.trim()})`);
       } else if (type === "withdraw") {
         setLocalOptimisticTxs((prev) => [
           {
             id: serverTxId,
             type: "withdrawal",
             amount: val,
-            status: "completed",
+            status: "pending",
             payment_provider: providerName,
             created_at: new Date().toISOString(),
             metadata: {
               bank: providerName,
-              accountNumber: user.phone || user.mobile,
+              accountNumber: accountNumber.trim() || user.phone || user.mobile,
+              accountHolder: accountHolder.trim(),
             },
           },
           ...prev,
@@ -399,7 +384,7 @@ const WalletView: React.FC<WalletViewProps> = ({
           ...prev,
           balance: typeof result.balance === "number" ? result.balance : prev.balance - val,
         }));
-        showWalletNotice("success", t("done"));
+        showWalletNotice("success", `${t("pendingStatus")} — ${val} ${t("etb")} (${providerName})`);
       } else if (type === "transfer") {
         const fee = val * APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT;
         const totalDeduction = val + fee;
@@ -411,7 +396,7 @@ const WalletView: React.FC<WalletViewProps> = ({
             id: serverTxId,
             type,
             amount: val,
-            status: "completed",
+            status: "pending",
             payment_provider: "Platform Wallet",
             created_at: new Date().toISOString(),
             recipient_username: resolvedUsername,
@@ -428,7 +413,10 @@ const WalletView: React.FC<WalletViewProps> = ({
         }));
         setVerifiedRecipient(null);
         setRecipientLookupError(null);
-        showWalletNotice("success", `${val} ${t("etb")} -> @${resolvedUsername}`);
+        showWalletNotice(
+          "success",
+          `${t("pendingStatus")} — ${val} ${t("etb")} -> @${resolvedUsername}`,
+        );
       }
 
       void onSyncNow?.();
@@ -729,56 +717,23 @@ const WalletView: React.FC<WalletViewProps> = ({
 
       {activeTab === "deposit" && (
         <div className="space-y-6">
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between ml-1">
-              <span className="text-[10px] font-black uppercase text-hb-muted tracking-widest">
-                {t("paymentProvider")}
-              </span>
-              <button
-                onClick={() => setShowMethods(!showMethods)}
-                className="text-[10px] font-black uppercase text-hb-gold tracking-widest flex items-center gap-1.5 bg-hb-gold/10 px-2.5 py-1 rounded-lg border border-hb-gold/20"
-              >
-                {showMethods ? t("close") : t("change")}
-                <i className={`fas fa-chevron-${showMethods ? "up" : "down"} text-[8px]`}></i>
-              </button>
-            </div>
+          <div className="flex flex-col gap-2.5">
+            <span className="text-[10px] font-black uppercase text-hb-muted tracking-widest ml-1">
+              {t("paymentProvider")}
+            </span>
 
-            {showMethods ? (
-              <div className="grid grid-cols-2 gap-3 max-w-[180px] animate-in fade-in slide-in-from-top-2 duration-300">
-                <MethodButton
-                  id="telebirr"
-                  selected={selectedMethod === "telebirr"}
-                  logoUrl={LOGOS.telebirr}
-                  onClick={(id) => { setSelectedMethod(id); setShowMethods(false); }}
-                />
-                <MethodButton
-                  id="cbe"
-                  selected={selectedMethod === "cbe"}
-                  logoUrl={LOGOS.cbe}
-                  onClick={(id) => { setSelectedMethod(id); setShowMethods(false); }}
-                />
-              </div>
-            ) : (
-              <div
-                onClick={() => setShowMethods(true)}
-                className="bg-hb-surface border border-hb-border p-4 rounded-2xl flex items-center justify-between cursor-pointer hover:border-hb-gold/30 transition-all group"
-              >
-                <div className="flex items-center gap-4">
-                  <img src={LOGOS[selectedMethod]} className="w-10 h-10 rounded-xl object-contain bg-white p-1" alt={selectedMethod} />
-                  <div>
-                    <span className="text-white font-black text-sm uppercase tracking-tighter italic">
-                      {selectedMethod === "cbe" ? "CBE Birr" : "Telebirr"}
-                    </span>
-                    <p className="text-[10px] text-hb-muted font-bold uppercase tracking-widest">
-                      {t("activeProvider")}
-                    </p>
-                  </div>
-                </div>
-                <div className="w-8 h-8 rounded-lg bg-white/5 flex items-center justify-center text-hb-muted group-hover:text-hb-gold transition-colors">
-                  <i className="fas fa-shuffle text-xs"></i>
-                </div>
-              </div>
-            )}
+            <div className="grid grid-cols-2 gap-3">
+              <MethodButton
+                id="telebirr"
+                selected={selectedMethod === "telebirr"}
+                onClick={setSelectedMethod}
+              />
+              <MethodButton
+                id="cbe"
+                selected={selectedMethod === "cbe"}
+                onClick={setSelectedMethod}
+              />
+            </div>
           </div>
 
           <div className="bg-hb-surface p-7 rounded-[24px] border border-hb-border shadow-sm space-y-6">
@@ -868,56 +823,23 @@ const WalletView: React.FC<WalletViewProps> = ({
 
       {activeTab === "withdraw" && (
         <div className="space-y-6">
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between ml-1">
-              <span className="text-[10px] font-black uppercase text-hb-muted tracking-widest">
-                {t("paymentProvider")}
-              </span>
-              <button
-                onClick={() => setShowWithdrawMethods(!showWithdrawMethods)}
-                className="text-[10px] font-black uppercase text-hb-gold tracking-widest flex items-center gap-1.5 bg-hb-gold/10 px-2.5 py-1 rounded-lg border border-hb-gold/20"
-              >
-                {showWithdrawMethods ? t("close") : t("change")}
-                <i className={`fas fa-chevron-${showWithdrawMethods ? "up" : "down"} text-[8px]`}></i>
-              </button>
-            </div>
+          <div className="flex flex-col gap-2.5">
+            <span className="text-[10px] font-black uppercase text-hb-muted tracking-widest ml-1">
+              {t("paymentProvider")}
+            </span>
 
-            {showWithdrawMethods ? (
-              <div className="grid grid-cols-2 gap-3 max-w-[180px] animate-in fade-in slide-in-from-top-2 duration-300">
-                <MethodButton
-                  id="telebirr"
-                  selected={withdrawMethod === "telebirr"}
-                  logoUrl={LOGOS.telebirr}
-                  onClick={(id) => { setWithdrawMethod(id); setShowWithdrawMethods(false); }}
-                />
-                <MethodButton
-                  id="cbe"
-                  selected={withdrawMethod === "cbe"}
-                  logoUrl={LOGOS.cbe}
-                  onClick={(id) => { setWithdrawMethod(id); setShowWithdrawMethods(false); }}
-                />
-              </div>
-            ) : (
-              <div
-                onClick={() => setShowWithdrawMethods(true)}
-                className="bg-hb-surface border border-hb-border p-4 rounded-2xl flex items-center justify-between cursor-pointer hover:border-hb-gold/30 transition-all group"
-              >
-                <div className="flex items-center gap-4">
-                  <img src={LOGOS[withdrawMethod]} className="w-10 h-10 rounded-xl object-contain bg-white p-1" alt={withdrawMethod} />
-                  <div>
-                    <span className="text-white font-black text-sm uppercase tracking-tighter italic">
-                      {withdrawMethod === "cbe" ? "CBE Birr" : "Telebirr"}
-                    </span>
-                    <p className="text-[10px] text-hb-muted font-bold uppercase tracking-widest">
-                      {t("payoutProvider")}
-                    </p>
-                  </div>
-                </div>
-                <div className="w-8 h-8 rounded-lg bg-white/5 flex items-center justify-center text-hb-muted group-hover:text-hb-gold transition-colors">
-                  <i className="fas fa-shuffle text-xs"></i>
-                </div>
-              </div>
-            )}
+            <div className="grid grid-cols-2 gap-3">
+              <MethodButton
+                id="telebirr"
+                selected={withdrawMethod === "telebirr"}
+                onClick={setWithdrawMethod}
+              />
+              <MethodButton
+                id="cbe"
+                selected={withdrawMethod === "cbe"}
+                onClick={setWithdrawMethod}
+              />
+            </div>
           </div>
 
           <div className="bg-hb-surface p-7 rounded-[24px] border border-hb-border shadow-sm space-y-6">

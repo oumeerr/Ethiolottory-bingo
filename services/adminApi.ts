@@ -74,33 +74,44 @@ export async function getAdminAuthStatus(): Promise<{
 }
 
 export async function adminClaimFirstRun(
-  email: string,
+  identifier: string,
   password: string,
   fullName?: string,
 ): Promise<{ admin: AdminSessionUser; token: string; dataMode: AdminDataMode }> {
+  const clean = identifier.trim();
   const res = await adminFetch<{
     admin: AdminSessionUser;
     token: string;
     dataMode: AdminDataMode;
   }>("/api/admin/auth/claim", {
     method: "POST",
-    body: JSON.stringify({ email, password, fullName }),
+    body: JSON.stringify({
+      identifier: clean,
+      email: clean.includes("@") ? clean : undefined,
+      password,
+      fullName,
+    }),
   });
   setStoredAdminToken(res.token);
   return res;
 }
 
 export async function adminLoginWithCredentials(
-  email: string,
+  identifier: string,
   password: string,
 ): Promise<{ admin: AdminSessionUser; token: string; dataMode: AdminDataMode }> {
+  const clean = identifier.trim();
   const res = await adminFetch<{
     admin: AdminSessionUser;
     token: string;
     dataMode: AdminDataMode;
   }>("/api/admin/auth/login", {
     method: "POST",
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({
+      identifier: clean,
+      email: clean.includes("@") ? clean : undefined,
+      password,
+    }),
   });
   setStoredAdminToken(res.token);
   return res;

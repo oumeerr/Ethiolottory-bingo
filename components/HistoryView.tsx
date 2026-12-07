@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { generateCard, generateMiniCard } from "../services/constants";
 import { Language, User } from "../types";
 import { createTranslator } from "../services/i18n";
+import CalledNumbersMiniTable from "./CalledNumbersMiniTable";
 
 interface HistoryViewProps {
   user: User;
@@ -141,15 +142,15 @@ const HistoryView: React.FC<HistoryViewProps> = ({ user, lang }) => {
                   </div>
                 </div>
 
-                <div className="p-5 grid grid-cols-12 gap-6 bg-black">
-                  <div className="col-span-7">
+                <div className="p-5 space-y-5 bg-black">
+                  <div>
                     <div className="flex items-center justify-between mb-3 px-1">
                       <span className="text-[9px] font-black text-hb-gold uppercase tracking-widest italic">
                         {t("matchCardNum", { id: h.cardId })}
                       </span>
                     </div>
                     <div
-                      className={`grid ${h.mode === "mini" ? "grid-cols-3" : "grid-cols-5"} gap-1 bg-[#0A0A0A] p-3 rounded-2xl border border-hb-border shadow-inner`}
+                      className={`grid ${h.mode === "mini" ? "grid-cols-3" : "grid-cols-5"} gap-1.5 bg-[#0A0A0A] p-3 rounded-2xl border border-hb-border shadow-inner max-w-[260px] mx-auto`}
                     >
                       {flatGrid.map((num, idx) => {
                         const isMarked = num === 0 || calledSet.has(num);
@@ -157,7 +158,7 @@ const HistoryView: React.FC<HistoryViewProps> = ({ user, lang }) => {
                         return (
                           <div
                             key={idx}
-                            className={`aspect-square flex items-center justify-center text-[10px] font-black rounded-lg border transition-all
+                            className={`aspect-square flex items-center justify-center text-[11px] font-black rounded-lg border transition-all
                               ${
                                 isWinningNum
                                   ? "bg-hb-gold text-hb-blueblack border-hb-gold shadow-sm"
@@ -173,45 +174,13 @@ const HistoryView: React.FC<HistoryViewProps> = ({ user, lang }) => {
                     </div>
                   </div>
 
-                  <div className="col-span-5 flex flex-col">
-                    <div className="flex items-center justify-between mb-3 px-1">
-                      <span className="text-[9px] font-black text-hb-gold uppercase tracking-widest italic">
-                        {t("callLog")}
-                      </span>
-                    </div>
-                    <div className="flex-1 bg-hb-surface border border-hb-border/50 rounded-2xl overflow-hidden flex flex-col max-h-[160px]">
-                      <div className="flex-1 overflow-y-auto p-2 space-y-1.5 no-scrollbar">
-                        {h.calledNumbers.map((num: number, idx: number) => {
-                          const isWinningNum = (h.winNumbers as number[])?.includes(num);
-                          return (
-                            <div
-                              key={idx}
-                              className={`flex items-center gap-2 p-1.5 rounded-xl border transition-all
-                                ${
-                                  isWinningNum
-                                    ? "bg-hb-gold text-hb-blueblack border-hb-gold shadow-sm"
-                                    : "bg-black/20 text-white border-hb-border shadow-sm"
-                                }`}
-                            >
-                              <span
-                                className={`w-5 h-5 shrink-0 rounded-lg flex items-center justify-center text-[8px] font-black border ${isWinningNum ? "bg-hb-blueblack/20 border-hb-blueblack/10 text-hb-blueblack" : "bg-black border-hb-border text-hb-muted"}`}
-                              >
-                                {idx + 1}
-                              </span>
-                              <span className="text-[11px] font-black tracking-tight uppercase">
-                                {num === 0 ? "★" : `B-${num}`}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <div className="p-2 bg-black border-t border-hb-border/50 text-center">
-                        <span className="text-[8px] font-black text-hb-gold/40 uppercase tracking-widest italic">
-                          {t("endOfSession")}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                  <CalledNumbersMiniTable
+                    calledNumbers={h.calledNumbers}
+                    winNumbers={h.winNumbers}
+                    mode={h.mode}
+                    theme="dark"
+                    title={t("callLog")}
+                  />
                 </div>
 
                 <div className="px-5 py-4 flex items-center justify-between bg-[#050505] border-t border-hb-border/50">

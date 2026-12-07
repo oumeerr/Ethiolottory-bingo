@@ -10,18 +10,14 @@ import type { ViteDevServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import type {
   AdminAuditLogRecord,
-  AdminOtpEventItem,
   AdminPaymentProofRecord,
 } from "./types/admin";
-import {
-  checkVonageVerify,
-  getVonageConfig,
-  hashRecipient,
-  maskRecipient,
-  sendVonageSms,
-  startVonageVerify,
-} from "./server/vonageService";
 import { registerAdminRoutes } from "./server/adminRoutes";
+import {
+  OWNER_EMAIL,
+  isAuthorizedAdminOrOwner,
+  isAuthorizedAdminPhone,
+} from "./config";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,7 +80,54 @@ interface LocalGameHistory {
   created_at: string;
 }
 
+const hashUserPassword = (password: string): string => {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+};
+
+const verifyUserPassword = (stored: string | null | undefined, supplied: string): boolean => {
+  if (!stored || !supplied) return false;
+  if (stored.startsWith("scrypt$")) {
+    const parts = stored.split("$");
+    if (parts.length !== 3) return false;
+    const [, salt, storedHex] = parts;
+    try {
+      const derivedBuf = crypto.scryptSync(supplied, salt, 64);
+      const storedBuf = Buffer.from(storedHex, "hex");
+      if (derivedBuf.length !== storedBuf.length) return false;
+      return crypto.timingSafeEqual(derivedBuf, storedBuf);
+    } catch {
+      return false;
+    }
+  }
+  const a = Buffer.from(stored, "utf8");
+  const b = Buffer.from(supplied, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
 const localProfiles: LocalProfile[] = [
+  {
+    id: "owner-0950842537",
+    telegram_id: 10001,
+    referral_id: "10001",
+    username: "Oumer",
+    phone: "+251950842537",
+    email: OWNER_EMAIL,
+    password: hashUserPassword(process.env.OWNER_DEFAULT_PASSWORD || "Oumer@12"),
+    balance: 1000,
+    bonus_balance: 0,
+    games_played: 0,
+    games_won: 0,
+    games_won_after_deposit: 0,
+    has_deposited: true,
+    referrals_count: 0,
+    is_admin: true,
+    account_status: "active",
+    phone_verified: true,
+    created_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+  },
   {
     id: "demo-user-1",
     telegram_id: 48291,
@@ -134,10 +177,6 @@ const generateUniqueFiveDigitId = (): number => {
   }
   return Math.floor(10000 + Math.random() * 90000);
 };
-const localOtps = new Map<
-  string,
-  { otp?: string; vonageRequestId?: string; provider: "vonage" | "local_fallback"; expiresAt: number }
->();
 let localStakes: LocalStake[] = [];
 const localGames: LocalGameHistory[] = [
   {
@@ -174,15 +213,7 @@ const localTransactions: Array<Record<string, unknown>> = [
     created_at: new Date(Date.now() - 45 * 60_000).toISOString(),
   },
 ];
-const localOtpEvents: AdminOtpEventItem[] = [
-  {
-    id: "otp-evt-demo-1",
-    masked_recipient: "+25191****344",
-    provider: "local_fallback",
-    status: "verified",
-    created_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
-  },
-];
+
 const localPaymentProofs: AdminPaymentProofRecord[] = [
   {
     id: "proof-demo-1",
@@ -368,33 +399,6 @@ const normalizeEthiopianPhone = (raw?: string): string => {
 const isValidEmail = (raw?: string): boolean => {
   const trimmed = (raw || "").trim();
   return trimmed.length <= 150 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
-};
-
-const hashUserPassword = (password: string): string => {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `scrypt$${salt}$${derived}`;
-};
-
-const verifyUserPassword = (stored: string | null | undefined, supplied: string): boolean => {
-  if (!stored || !supplied) return false;
-  if (stored.startsWith("scrypt$")) {
-    const parts = stored.split("$");
-    if (parts.length !== 3) return false;
-    const [, salt, storedHex] = parts;
-    try {
-      const derivedBuf = crypto.scryptSync(supplied, salt, 64);
-      const storedBuf = Buffer.from(storedHex, "hex");
-      if (derivedBuf.length !== storedBuf.length) return false;
-      return crypto.timingSafeEqual(derivedBuf, storedBuf);
-    } catch {
-      return false;
-    }
-  }
-  const a = Buffer.from(stored, "utf8");
-  const b = Buffer.from(supplied, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
 };
 
 const findSupabaseProfileByIdentifier = async (
@@ -708,236 +712,6 @@ const createApp = async () => {
     }
   });
 
-  const logOtpEvent = async (event: {
-    identifier: string;
-    provider: "vonage" | "local_fallback";
-    requestId?: string;
-    status: "requested" | "verified" | "failed" | "expired";
-    errorCode?: string;
-    errorSummary?: string;
-  }) => {
-    const masked = maskRecipient(event.identifier);
-    const hash = hashRecipient(event.identifier);
-    const createdAt = new Date().toISOString();
-
-    if (supabase) {
-      try {
-        await supabase.from("otp_events").insert([
-          {
-            masked_recipient: masked,
-            recipient_hash: hash,
-            provider: event.provider,
-            request_id: event.requestId || null,
-            status: event.status,
-            error_code: event.errorCode || null,
-            error_summary: event.errorSummary || null,
-            created_at: createdAt,
-          },
-        ]);
-        return;
-      } catch (err) {
-        console.error("Failed to insert otp_events row:", err);
-      }
-    }
-
-    localOtpEvents.unshift({
-      id: `otp-evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      masked_recipient: masked,
-      provider: event.provider,
-      request_id: event.requestId || null,
-      status: event.status,
-      error_code: event.errorCode || null,
-      error_summary: event.errorSummary || null,
-      created_at: createdAt,
-    });
-  };
-
-  // Auth: Send OTP (Vonage Verify when configured, local fallback otherwise)
-  app.post("/api/auth/send-otp", async (req: Request, res: Response) => {
-    try {
-      const { identifier } = req.body as { identifier?: string };
-      if (!identifier || !identifier.trim()) {
-        return res.status(400).json({ error: "Identifier is required" });
-      }
-      const cleanId = identifier.trim();
-      const vonageCfg = getVonageConfig();
-
-      if (vonageCfg.configured) {
-        if (vonageCfg.otpChannel === "messages") {
-          const otp = Math.floor(100000 + Math.random() * 900000).toString();
-          const smsRes = await sendVonageSms({
-            to: cleanId,
-            text: `Your ${vonageCfg.brandName} verification code is ${otp}. Valid for 5 minutes.`,
-          });
-
-          if (smsRes.ok) {
-            localOtps.set(cleanId, {
-              otp,
-              vonageRequestId: smsRes.messageUUID,
-              provider: "vonage",
-              expiresAt: Date.now() + 5 * 60 * 1000,
-            });
-            await logOtpEvent({
-              identifier: cleanId,
-              provider: "vonage",
-              requestId: smsRes.messageUUID,
-              status: "requested",
-            });
-            return res.status(200).json({ success: true, provider: "vonage" });
-          }
-
-          await logOtpEvent({
-            identifier: cleanId,
-            provider: "vonage",
-            status: "failed",
-            errorCode: smsRes.errorCode,
-            errorSummary: smsRes.errorText,
-          });
-          return res.status(502).json({
-            error: smsRes.errorText || "Failed to dispatch verification SMS",
-          });
-        }
-
-        const startRes = await startVonageVerify(cleanId);
-        if (startRes.ok && startRes.requestId) {
-          localOtps.set(cleanId, {
-            vonageRequestId: startRes.requestId,
-            provider: "vonage",
-            expiresAt: Date.now() + 5 * 60 * 1000,
-          });
-          await logOtpEvent({
-            identifier: cleanId,
-            provider: "vonage",
-            requestId: startRes.requestId,
-            status: "requested",
-          });
-          return res.status(200).json({ success: true, provider: "vonage" });
-        }
-
-        await logOtpEvent({
-          identifier: cleanId,
-          provider: "vonage",
-          status: "failed",
-          errorCode: startRes.errorCode,
-          errorSummary: startRes.errorText,
-        });
-        return res.status(502).json({
-          error: startRes.errorText || "Failed to dispatch verification SMS",
-        });
-      }
-
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      localOtps.set(cleanId, {
-        otp,
-        provider: "local_fallback",
-        expiresAt: Date.now() + 5 * 60 * 1000,
-      });
-
-      if (supabase) {
-        await supabase.from("otp_verifications").insert([{ identifier: cleanId, otp }]);
-      }
-
-      await logOtpEvent({
-        identifier: cleanId,
-        provider: "local_fallback",
-        status: "requested",
-      });
-
-      return res.status(200).json({
-        success: true,
-        provider: "local_fallback",
-        devOtp: !isSupabaseReady ? otp : undefined,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return res.status(500).json({ error: msg });
-    }
-  });
-
-  // Auth: Verify OTP
-  app.post("/api/auth/verify-otp", async (req: Request, res: Response) => {
-    try {
-      const { identifier, otp } = req.body as {
-        identifier?: string;
-        otp?: string;
-      };
-      if (!identifier || !otp) {
-        return res.status(400).json({ error: "Identifier and OTP required" });
-      }
-      const cleanId = identifier.trim();
-      const cleanOtp = otp.trim();
-      const record = localOtps.get(cleanId);
-
-      if (record && record.provider === "vonage" && record.vonageRequestId && !record.otp) {
-        const checkRes = await checkVonageVerify(record.vonageRequestId, cleanOtp);
-        if (checkRes.ok) {
-          localOtps.delete(cleanId);
-          await logOtpEvent({
-            identifier: cleanId,
-            provider: "vonage",
-            requestId: record.vonageRequestId,
-            status: "verified",
-          });
-          return res.status(200).json({ success: true });
-        }
-
-        await logOtpEvent({
-          identifier: cleanId,
-          provider: "vonage",
-          requestId: record.vonageRequestId,
-          status: "failed",
-          errorCode: checkRes.errorCode,
-          errorSummary: checkRes.errorText,
-        });
-        return res.status(400).json({ error: checkRes.errorText || "Invalid OTP code" });
-      }
-
-      if (record && record.otp === cleanOtp && record.expiresAt > Date.now()) {
-        localOtps.delete(cleanId);
-        await logOtpEvent({
-          identifier: cleanId,
-          provider: record.provider,
-          requestId: record.vonageRequestId,
-          status: "verified",
-        });
-        return res.status(200).json({ success: true });
-      }
-
-      if (supabase) {
-        const { data } = await supabase
-          .from("otp_verifications")
-          .select("*")
-          .eq("identifier", cleanId)
-          .eq("otp", cleanOtp)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-        if (data) {
-          await logOtpEvent({
-            identifier: cleanId,
-            provider: "local_fallback",
-            status: "verified",
-          });
-          return res.status(200).json({ success: true });
-        }
-      }
-
-      await logOtpEvent({
-        identifier: cleanId,
-        provider: getVonageConfig().configured ? "vonage" : "local_fallback",
-        status: "failed",
-        errorCode: "INVALID_CODE",
-        errorSummary: "OTP mismatch or expired",
-      });
-
-      return res.status(400).json({ error: "Invalid OTP code" });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return res.status(500).json({ error: msg });
-    }
-  });
-
   // Auth: Login (Phone, Email, or Username + Password)
   app.post("/api/auth/login", async (req: Request, res: Response) => {
     try {
@@ -951,7 +725,34 @@ const createApp = async () => {
       }
 
       if (supabase) {
-        const data = await findSupabaseProfileByIdentifier(cleanId);
+        let data = await findSupabaseProfileByIdentifier(cleanId);
+        const ownerDefaultPw = process.env.OWNER_DEFAULT_PASSWORD || "Oumer@12";
+        if (!data && isAuthorizedAdminPhone(cleanId) && password === ownerDefaultPw) {
+          const fiveDigitId = generateUniqueFiveDigitId();
+          const { data: insertedOwner } = await supabase
+            .from("profiles")
+            .insert([
+              {
+                username: "Oumer",
+                phone: "+251950842537",
+                email: OWNER_EMAIL,
+                password: hashUserPassword(password),
+                balance: 25,
+                bonus_balance: 0,
+                telegram_id: fiveDigitId,
+                referral_id: String(fiveDigitId),
+                phone_verified: true,
+                account_status: "active",
+                is_admin: true,
+              },
+            ])
+            .select("*")
+            .maybeSingle();
+          if (insertedOwner) {
+            data = insertedOwner as Record<string, unknown>;
+          }
+        }
+
         const storedPassword = typeof data?.password === "string" ? data.password : "";
 
         if (!data || !verifyUserPassword(storedPassword, password)) {
@@ -968,7 +769,15 @@ const createApp = async () => {
 
         const { password: _pw, ...safeProfile } = data;
         void _pw;
-        return res.status(200).json({ profile: safeProfile });
+        return res.status(200).json({
+          profile: {
+            ...safeProfile,
+            is_admin: isAuthorizedAdminOrOwner(
+              typeof safeProfile.email === "string" ? safeProfile.email : "",
+              typeof safeProfile.phone === "string" ? safeProfile.phone : "",
+            ),
+          },
+        });
       }
 
       const profile = findLocalProfileByIdentifier(cleanId);
@@ -985,7 +794,12 @@ const createApp = async () => {
 
       const { password: _pw, ...safeProfile } = profile;
       void _pw;
-      return res.status(200).json({ profile: safeProfile });
+      return res.status(200).json({
+        profile: {
+          ...safeProfile,
+          is_admin: isAuthorizedAdminOrOwner(safeProfile.email, safeProfile.phone),
+        },
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
@@ -1138,6 +952,7 @@ const createApp = async () => {
               referrer_id: validReferrerId,
               phone_verified: false,
               account_status: "active",
+              is_admin: isAuthorizedAdminOrOwner(cleanEmail, cleanPhone),
             },
           ])
           .select("*")
@@ -1162,6 +977,7 @@ const createApp = async () => {
           profile: {
             ...safeProfile,
             referral_id: String(fiveDigitId),
+            is_admin: isAuthorizedAdminOrOwner(cleanEmail, cleanPhone),
           },
           inviteApplied: Boolean(validReferrerId),
         });
@@ -1237,6 +1053,7 @@ const createApp = async () => {
         referrer_id: referrer?.telegram_id,
         account_status: "active",
         phone_verified: false,
+        is_admin: isAuthorizedAdminOrOwner(cleanEmail, cleanPhone),
         created_at: new Date().toISOString(),
       };
       localProfiles.push(newProfile);
@@ -1244,7 +1061,10 @@ const createApp = async () => {
       const { password: _pw, ...safeProfile } = newProfile;
       void _pw;
       return res.status(200).json({
-        profile: safeProfile,
+        profile: {
+          ...safeProfile,
+          is_admin: isAuthorizedAdminOrOwner(safeProfile.email, safeProfile.phone),
+        },
         inviteApplied: Boolean(referrer),
       });
     } catch (err) {
@@ -1821,17 +1641,12 @@ const createApp = async () => {
           const nowIso = new Date().toISOString();
           const newSenderBalance = Number((Number(senderProfile.balance) - totalDeduction).toFixed(2));
 
+          // Hold funds from sender until admin approves transfer; do NOT credit recipient yet
           const { error: debitErr } = await supabase
             .from("profiles")
             .update({ balance: newSenderBalance, updated_at: nowIso })
             .eq("telegram_id", numericUserId);
           if (debitErr) throw debitErr;
-
-          const { error: creditErr } = await supabase
-            .from("profiles")
-            .update({ balance: Number((recipient.balance + numericAmount).toFixed(2)), updated_at: nowIso })
-            .eq("telegram_id", recipient.telegram_id);
-          if (creditErr) throw creditErr;
 
           const { data: txRow, error: txErr } = await supabase
             .from("transactions")
@@ -1841,12 +1656,14 @@ const createApp = async () => {
                 phone: senderProfile.phone || null,
                 amount: numericAmount,
                 type: "transfer",
-                status: "completed",
+                status: "pending",
                 payment_provider: "Platform Wallet",
                 metadata: {
+                  recipientId: recipient.telegram_id,
                   recipientUsername: recipient.username,
                   recipientPhone: maskPhone(recipient.phone),
                   fee,
+                  totalDeduction,
                 },
               },
             ])
@@ -1856,6 +1673,7 @@ const createApp = async () => {
 
           return res.status(200).json({
             success: true,
+            status: "pending",
             balance: newSenderBalance,
             recipientUsername: recipient.username,
             recipientPhone: maskPhone(recipient.phone),
@@ -1863,30 +1681,29 @@ const createApp = async () => {
           });
         } else {
           const sender = localProfiles.find((p) => p.telegram_id === numericUserId);
-          if (sender) {
-            if (sender.balance < totalDeduction) {
-              return res.status(400).json({ error: "Insufficient balance for transfer + 5% fee" });
-            }
-            sender.balance = Number((sender.balance - totalDeduction).toFixed(2));
+          if (!sender) {
+            return res.status(404).json({ error: "Sender profile not found" });
           }
-          const localRecipient = localProfiles.find(
-            (p) => p.telegram_id === recipient.telegram_id
-          );
-          if (localRecipient) {
-            localRecipient.balance = Number((localRecipient.balance + numericAmount).toFixed(2));
+          if (sender.balance < totalDeduction) {
+            return res.status(400).json({ error: "Insufficient balance for transfer + 5% fee" });
           }
+          // Hold funds from sender until admin approves transfer; do NOT credit recipient yet
+          sender.balance = Number((sender.balance - totalDeduction).toFixed(2));
 
           const newTx: Record<string, unknown> = {
             id: `tx-${Date.now()}`,
             user_id: numericUserId,
             amount: numericAmount,
             type,
-            status: "completed",
+            status: "pending",
             payment_provider: "Platform Wallet",
             recipient_username: recipient.username,
             metadata: {
+              recipientId: recipient.telegram_id,
+              recipientUsername: recipient.username,
               recipientPhone: maskPhone(recipient.phone),
               fee,
+              totalDeduction,
             },
             created_at: new Date().toISOString(),
           };
@@ -1894,7 +1711,8 @@ const createApp = async () => {
 
           return res.status(200).json({
             success: true,
-            balance: sender?.balance,
+            status: "pending",
+            balance: sender.balance,
             recipientUsername: recipient.username,
             recipientPhone: maskPhone(recipient.phone),
             transaction: newTx,
@@ -1907,7 +1725,7 @@ const createApp = async () => {
           return res.status(400).json({ error: "Minimum withdrawal is 100 ETB" });
         }
 
-        const withdrawStatus = status === "pending" ? "pending" : "completed";
+        const withdrawStatus = "pending";
         const withdrawMeta: Record<string, unknown> = {
           ...(lookupInput ? { recipientUsername: lookupInput } : {}),
           ...(normalizedProvider ? { bank: normalizedProvider, method: rawProvider || normalizedProvider } : {}),
@@ -2008,7 +1826,7 @@ const createApp = async () => {
           return res.status(400).json({ error: "Minimum deposit is 30 ETB" });
         }
 
-        const depositStatus = status === "completed" ? "completed" : "pending";
+        const depositStatus = "pending";
         const depositMeta: Record<string, unknown> = {
           ...(lookupInput ? { recipientUsername: lookupInput } : {}),
           ...(normalizedProvider ? { provider: normalizedProvider, method: rawProvider || normalizedProvider } : {}),
@@ -2041,17 +1859,13 @@ const createApp = async () => {
           if (error) throw error;
           return res.status(200).json({
             success: true,
+            status: "pending",
             credited: false,
             transaction: txRow,
           });
         }
 
         const prof = findLocalProfile(numericUserId);
-        const shouldCreditNow = depositStatus === "completed";
-        if (prof && shouldCreditNow) {
-          prof.balance = Number((prof.balance + numericAmount).toFixed(2));
-          prof.has_deposited = true;
-        }
         const newTx: Record<string, unknown> = {
           id: `tx-${Date.now()}`,
           user_id: prof?.telegram_id ?? numericUserId,
@@ -2066,7 +1880,8 @@ const createApp = async () => {
         localTransactions.unshift(newTx);
         return res.status(200).json({
           success: true,
-          credited: shouldCreditNow,
+          status: "pending",
+          credited: false,
           has_deposited: prof?.has_deposited ?? false,
           balance: prof?.balance,
           transaction: newTx,
@@ -2275,6 +2090,175 @@ const createApp = async () => {
 
       const games = localGames.filter((g) => g.winner_id === telegramId);
       return res.status(200).json({ games });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Real-time Leaderboard & Recent Winner History
+  app.get("/api/leaderboard", async (_req: Request, res: Response) => {
+    try {
+      const now = Date.now();
+      const dayAgo = now - 24 * 60 * 60 * 1000;
+      const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+
+      if (supabase) {
+        const [{ data: profilesData, error: profErr }, { data: gamesData, error: gamesErr }] =
+          await Promise.all([
+            supabase
+              .from("profiles")
+              .select("telegram_id, username, balance, bonus_balance, games_played, games_won")
+              .order("balance", { ascending: false })
+              .limit(50),
+            supabase
+              .from("game_history")
+              .select("id, winner_id, prize_amount, card_id, mode, player_count, created_at")
+              .order("created_at", { ascending: false })
+              .limit(50),
+          ]);
+
+        if (profErr) throw profErr;
+        if (gamesErr) throw gamesErr;
+
+        const profileList = profilesData || [];
+        const gameList = gamesData || [];
+        const nameMap = new Map<number, string>();
+        profileList.forEach((p) => {
+          nameMap.set(Number(p.telegram_id), p.username || `Player_${p.telegram_id}`);
+        });
+
+        const winStats = new Map<
+          number,
+          { dailyWinnings: number; weeklyWinnings: number; dailyWins: number; weeklyWins: number }
+        >();
+        for (const g of gameList) {
+          const wId = Number(g.winner_id);
+          const createdMs = new Date(g.created_at).getTime();
+          const prize = Number(g.prize_amount) || 0;
+          const entry = winStats.get(wId) || {
+            dailyWinnings: 0,
+            weeklyWinnings: 0,
+            dailyWins: 0,
+            weeklyWins: 0,
+          };
+          if (createdMs >= weekAgo) {
+            entry.weeklyWinnings += prize;
+            entry.weeklyWins += 1;
+          }
+          if (createdMs >= dayAgo) {
+            entry.dailyWinnings += prize;
+            entry.dailyWins += 1;
+          }
+          winStats.set(wId, entry);
+        }
+
+        const players = profileList.map((p) => {
+          const tid = Number(p.telegram_id);
+          const stats = winStats.get(tid) || {
+            dailyWinnings: 0,
+            weeklyWinnings: 0,
+            dailyWins: 0,
+            weeklyWins: 0,
+          };
+          return {
+            telegram_id: tid,
+            username: p.username || `Player_${tid}`,
+            balance: Number(p.balance) || 0,
+            games_played: Number(p.games_played) || 0,
+            games_won: Number(p.games_won) || 0,
+            dailyWinnings: stats.dailyWinnings,
+            weeklyWinnings: stats.weeklyWinnings,
+            dailyWins: stats.dailyWins,
+            weeklyWins: stats.weeklyWins,
+          };
+        });
+
+        const recentHistory = gameList.slice(0, 15).map((g) => ({
+          id: String(g.id),
+          winner_id: Number(g.winner_id),
+          winner_username: nameMap.get(Number(g.winner_id)) || `Player_${g.winner_id}`,
+          prize_amount: Number(g.prize_amount) || 0,
+          card_id: Number(g.card_id) || 0,
+          mode: (g.mode === "mini" ? "mini" : "classic") as "classic" | "mini",
+          player_count: Number(g.player_count) || 2,
+          created_at: g.created_at,
+        }));
+
+        return res.status(200).json({
+          players,
+          recentHistory,
+          syncedAt: new Date().toISOString(),
+        });
+      }
+
+      const nameMap = new Map<number, string>();
+      localProfiles.forEach((p) => {
+        nameMap.set(Number(p.telegram_id), p.username || `Player_${p.telegram_id}`);
+      });
+
+      const winStats = new Map<
+        number,
+        { dailyWinnings: number; weeklyWinnings: number; dailyWins: number; weeklyWins: number }
+      >();
+      for (const g of localGames) {
+        const wId = Number(g.winner_id);
+        const createdMs = new Date(g.created_at).getTime();
+        const prize = Number(g.prize_amount) || 0;
+        const entry = winStats.get(wId) || {
+          dailyWinnings: 0,
+          weeklyWinnings: 0,
+          dailyWins: 0,
+          weeklyWins: 0,
+        };
+        if (createdMs >= weekAgo) {
+          entry.weeklyWinnings += prize;
+          entry.weeklyWins += 1;
+        }
+        if (createdMs >= dayAgo) {
+          entry.dailyWinnings += prize;
+          entry.dailyWins += 1;
+        }
+        winStats.set(wId, entry);
+      }
+
+      const players = localProfiles.map((p) => {
+        const tid = Number(p.telegram_id);
+        const stats = winStats.get(tid) || {
+          dailyWinnings: 0,
+          weeklyWinnings: 0,
+          dailyWins: 0,
+          weeklyWins: 0,
+        };
+        return {
+          telegram_id: tid,
+          username: p.username || `Player_${tid}`,
+          balance: Number(p.balance) || 0,
+          games_played: Number(p.games_played) || 0,
+          games_won: Number(p.games_won) || 0,
+          dailyWinnings: stats.dailyWinnings,
+          weeklyWinnings: stats.weeklyWinnings,
+          dailyWins: stats.dailyWins,
+          weeklyWins: stats.weeklyWins,
+        };
+      });
+
+      const recentHistory = localGames.slice(0, 15).map((g) => ({
+        id: String(g.id),
+        winner_id: Number(g.winner_id),
+        winner_username: nameMap.get(Number(g.winner_id)) || `Player_${g.winner_id}`,
+        prize_amount: Number(g.prize_amount) || 0,
+        card_id: Number(g.card_id) || 0,
+        mode: g.mode,
+        player_count: Number(g.player_count) || 2,
+        created_at: g.created_at,
+      }));
+
+      return res.status(200).json({
+        players,
+        recentHistory,
+        syncedAt: new Date().toISOString(),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
@@ -2546,8 +2530,8 @@ Authoritative Platform Knowledge (always give exact, truthful details):
    - Auto-Play toggle marks called numbers automatically; Manual mode lets players tap numbers themselves.
 8. Official Human Customer Support Contacts (24/7):
    - Email: oumerguye09@gmail.com
-   - Telegram: @wizmadream
-   - WhatsApp: +251950842537
+   - Telegram: @ethiolottorybingo (https://t.me/ethiolottorybingo)
+   - Telegram Channel: @ethiolottory_bingo (https://t.me/ethiolottory_bingo)
 ${accountSnapshot}
 
 Guidelines:
@@ -2776,7 +2760,7 @@ Guidelines:
           account_status:
             (p.account_status as "active" | "suspended" | "flagged") || "active",
           phone_verified: Boolean(p.phone_verified),
-          is_admin: Boolean(p.is_admin),
+          is_admin: isAuthorizedAdminOrOwner(p.email, p.phone),
           created_at: p.created_at,
           updated_at: p.updated_at,
         };
@@ -2874,6 +2858,7 @@ Guidelines:
           referral_id: safeLocalProfile.referral_id || String(safeLocalProfile.telegram_id),
           account_status: safeLocalProfile.account_status || "active",
           phone_verified: Boolean(safeLocalProfile.phone_verified),
+          is_admin: isAuthorizedAdminOrOwner(safeLocalProfile.email, safeLocalProfile.phone),
         },
         transactions,
         paymentProofs,
@@ -2894,7 +2879,6 @@ Guidelines:
     localProfiles,
     localGames,
     localTransactions,
-    localOtpEvents,
     localPaymentProofs,
     localAuditLogs,
     clearLobbyStakes,

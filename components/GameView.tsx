@@ -5,6 +5,7 @@ import { generateCard, generateMiniCard } from "../services/constants";
 import { soundEngine } from "../services/soundEngine";
 import { createTranslator } from "../services/i18n";
 import WinnerCelebrationModal from "./WinnerCelebrationModal";
+import CalledNumbersMiniTable, { getBingoBallInfo } from "./CalledNumbersMiniTable";
 
 interface GameViewProps {
   cardIds: number[];
@@ -570,20 +571,26 @@ const GameView: React.FC<GameViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 mb-10 justify-center h-[70px]">
-            {drawnNumbers.length > 0 ? (
-              <div className="flex flex-col items-center animate-in zoom-in-50 duration-300">
-                <div className="text-[38px] font-black text-white px-10 py-2 bg-black rounded-2xl border-[3px] border-hb-gold shadow-[0_10px_30px_rgba(255,215,0,0.2)] scale-110 relative tabular-nums italic">
-                  {drawnNumbers[drawnNumbers.length - 1]}
-                  <div className="absolute -top-3 -right-3 w-8 h-8 bg-hb-emerald text-white text-[12px] font-black rounded-xl flex items-center justify-center border-2 border-white/20 shadow-lg">
-                    {drawnNumbers.length}
+          <div className="flex items-center gap-3 mb-5 justify-center h-[74px]">
+            {drawnNumbers.length > 0 ? (() => {
+              const latestNum = drawnNumbers[drawnNumbers.length - 1];
+              const ballInfo = getBingoBallInfo(latestNum, mode);
+              return (
+                <div className="flex flex-col items-center animate-in zoom-in-50 duration-300">
+                  <div
+                    className={`text-[36px] font-black px-8 py-2 bg-black rounded-2xl border-[3px] shadow-[0_10px_30px_rgba(0,0,0,0.6)] scale-105 relative tabular-nums italic flex items-center gap-1 ${ballInfo.borderClass} ${ballInfo.textClass}`}
+                  >
+                    <span>{ballInfo.label}</span>
+                    <div className="absolute -top-3 -right-3 w-8 h-8 bg-hb-emerald text-white text-[12px] font-black rounded-xl flex items-center justify-center border-2 border-white/20 shadow-lg not-italic">
+                      {drawnNumbers.length}
+                    </div>
+                  </div>
+                  <div className="text-[10px] font-black text-hb-muted uppercase tracking-[0.3em] mt-4 opacity-40 italic">
+                    {t("liveFeedOutput")}
                   </div>
                 </div>
-                <div className="text-[10px] font-black text-hb-muted uppercase tracking-[0.3em] mt-5 opacity-40 italic">
-                  {t("liveFeedOutput")}
-                </div>
-              </div>
-            ) : (
+              );
+            })() : (
               <div className="flex items-center gap-3">
                 <div className="w-2.5 h-2.5 bg-hb-gold rounded-full animate-bounce"></div>
                 <span className="text-hb-muted italic text-[16px] uppercase tracking-[0.2em] font-black opacity-30">
@@ -591,6 +598,15 @@ const GameView: React.FC<GameViewProps> = ({
                 </span>
               </div>
             )}
+          </div>
+
+          <div className="px-3 mb-6">
+            <CalledNumbersMiniTable
+              calledNumbers={drawnNumbers}
+              mode={mode}
+              theme="dark"
+              title={t("callLog")}
+            />
           </div>
 
           <div className="px-5 mb-4 flex items-center justify-between">
@@ -643,6 +659,24 @@ const GameView: React.FC<GameViewProps> = ({
                       </span>
                     </div>
                   </div>
+                  {mode === "classic" && (
+                    <div className="grid grid-cols-5 gap-1.5 mb-1.5 px-2.5">
+                      {[
+                        { l: "B", cls: "bg-sky-500 text-white" },
+                        { l: "I", cls: "bg-amber-500 text-slate-950" },
+                        { l: "N", cls: "bg-emerald-500 text-white" },
+                        { l: "G", cls: "bg-violet-500 text-white" },
+                        { l: "O", cls: "bg-rose-500 text-white" },
+                      ].map((col) => (
+                        <div
+                          key={col.l}
+                          className={`py-0.5 rounded-md text-center text-[10px] font-black ${col.cls}`}
+                        >
+                          {col.l}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div
                     className={`grid ${mode === "mini" ? "grid-cols-3" : "grid-cols-5"} gap-1.5 justify-items-center bg-black p-2.5 rounded-2xl border border-hb-border/50`}
                   >

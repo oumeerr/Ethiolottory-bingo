@@ -10,6 +10,7 @@ import {
   PaymentProofItem,
 } from "./types";
 import { createTranslator, LANGUAGE_META } from "./services/i18n";
+import { isAuthorizedAdminOrOwner } from "./config";
 import { supabase } from "./services/supabaseClient";
 import { getUserReferralId } from "./lib/utils";
 import { soundEngine } from "./services/soundEngine";
@@ -79,6 +80,7 @@ const PlayerApp: React.FC = () => {
       return {
         ...parsed,
         referral_id: getUserReferralId(parsed),
+        isAdmin: isAuthorizedAdminOrOwner(parsed.email, parsed.phone || parsed.mobile),
       };
     }
     return {
@@ -217,6 +219,17 @@ const PlayerApp: React.FC = () => {
                   tr("withdrawalRefundedNotif", { amount: tx.amount.toLocaleString() }),
                 );
                 txNotifiedBalance = true;
+              } else if (tx.type === "transfer" && tx.status === "completed") {
+                showLiveNotification(
+                  "success",
+                  tr("transferCompletedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+              } else if (tx.type === "transfer" && tx.status === "failed") {
+                showLiveNotification(
+                  "warning",
+                  tr("transferRefundedNotif", { amount: tx.amount.toLocaleString() }),
+                );
+                txNotifiedBalance = true;
               }
             }
           }
@@ -326,7 +339,10 @@ const PlayerApp: React.FC = () => {
               incomingProfile.games_won_after_deposit ?? prev.games_won_after_deposit,
             phone_verified: nextVerified,
             account_status: nextStatus,
-            isAdmin: incomingProfile.is_admin ?? prev.isAdmin,
+            isAdmin: isAuthorizedAdminOrOwner(
+              incomingProfile.email ?? prev.email,
+              incomingProfile.phone ?? prev.phone ?? prev.mobile,
+            ),
           };
         });
       }
@@ -686,7 +702,7 @@ const PlayerApp: React.FC = () => {
                 account_status:
                   (data as { account_status?: "active" | "suspended" | "flagged" })
                     ?.account_status || "active",
-                isAdmin: data?.is_admin || false,
+                isAdmin: isAuthorizedAdminOrOwner(data?.email, cleanPhone || data?.phone),
               };
             });
 
@@ -706,14 +722,17 @@ const PlayerApp: React.FC = () => {
   const currentView = viewStack[viewStack.length - 1];
 
   const navigateTo = (view: View, reset = false) => {
+    const canAccessAdmin = isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile);
+    const targetView: View =
+      (view === "promo" || view === "sql-admin") && !canAccessAdmin ? "home" : view;
     if (reset) {
-      if (view === "home") {
+      if (targetView === "home") {
         setViewStack(["home"]);
       } else {
-        setViewStack(["home", view]);
+        setViewStack(["home", targetView]);
       }
     } else {
-      setViewStack((prev) => [...prev, view]);
+      setViewStack((prev) => [...prev, targetView]);
     }
     setSidebarOpen(false);
   };
@@ -1095,8 +1114,12 @@ const PlayerApp: React.FC = () => {
                 }}
               />
             )}
-          {currentView === "promo" && user.isAdmin && <PromoGenerator lang={lang} />}
-          {currentView === "promo" && !user.isAdmin && (
+          {currentView === "promo" &&
+            isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) && (
+            <PromoGenerator lang={lang} />
+          )}
+          {currentView === "promo" &&
+            !isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) && (
             <HomeView
               onQuickPlay={() => navigateTo("betting-list")}
               onOpenAssistant={() => setIsAssistantOpen(true)}
@@ -1105,7 +1128,20 @@ const PlayerApp: React.FC = () => {
               joinedMatch={joinedMatch}
             />
           )}
-          {currentView === "sql-admin" && <SqlAdminView user={user} />}
+          {currentView === "sql-admin" &&
+            isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) && (
+            <SqlAdminView user={user} />
+          )}
+          {currentView === "sql-admin" &&
+            !isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) && (
+            <HomeView
+              onQuickPlay={() => navigateTo("betting-list")}
+              onOpenAssistant={() => setIsAssistantOpen(true)}
+              lang={lang}
+              gameState={gameState}
+              joinedMatch={joinedMatch}
+            />
+          )}
           {currentView === "settings" && (
             <SettingsView
               lang={lang}

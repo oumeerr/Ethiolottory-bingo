@@ -168,11 +168,6 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({
           <div className="bg-gradient-to-br from-hb-surface to-[#121212] p-8 rounded-[2rem] border border-hb-border text-white shadow-xl mb-6 relative overflow-hidden">
             <div className="relative z-10">
               <div className="flex items-center gap-3 mb-2">
-                <img
-                  src="https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/4a/6c/2e/4a6c2e37-122e-130f-2169-2810c9d94944/AppIcon-0-0-1x_U007emarketing-0-5-0-85-220.png/512x512bb.jpg"
-                  className="w-8 h-8 rounded-lg bg-white p-0.5 object-contain"
-                  alt="Telebirr"
-                />
                 <h2 className="text-xl font-black italic uppercase">
                   {t("paymentVerification")}
                 </h2>
@@ -185,28 +180,34 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({
           </div>
 
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={() => setProvider("telebirr")}
-                className={`py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition-all ${
+                className={`h-14 rounded-2xl border-2 transition-all flex items-center justify-center cursor-pointer ${
                   provider === "telebirr"
-                    ? "bg-hb-gold text-hb-blueblack border-hb-gold"
-                    : "bg-hb-surface text-hb-muted border-hb-border"
+                    ? "bg-[#121212] border-hb-gold ring-2 ring-hb-gold/30"
+                    : "bg-hb-surface border-hb-border opacity-70 hover:opacity-100"
                 }`}
               >
-                Telebirr
+                <span className="text-lg font-black tracking-tight italic">
+                  <span className="text-sky-400">tele</span>
+                  <span className="text-emerald-400">birr</span>
+                </span>
               </button>
               <button
                 type="button"
                 onClick={() => setProvider("cbe_birr")}
-                className={`py-2.5 rounded-xl border text-xs font-black uppercase tracking-wider transition-all ${
+                className={`h-14 rounded-2xl border-2 transition-all flex items-center justify-center cursor-pointer ${
                   provider === "cbe_birr"
-                    ? "bg-hb-gold text-hb-blueblack border-hb-gold"
-                    : "bg-hb-surface text-hb-muted border-hb-border"
+                    ? "bg-[#121212] border-hb-gold ring-2 ring-hb-gold/30"
+                    : "bg-hb-surface border-hb-border opacity-70 hover:opacity-100"
                 }`}
               >
-                CBE Birr
+                <span className="text-base font-black tracking-tight uppercase">
+                  <span className="text-fuchsia-400">CBE</span>{" "}
+                  <span className="text-amber-300">Birr</span>
+                </span>
               </button>
             </div>
 

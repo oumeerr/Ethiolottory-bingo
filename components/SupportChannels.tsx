@@ -41,12 +41,12 @@ const SupportChannels: React.FC<SupportChannelsProps> = ({
       accent: "bg-sky-500/15 text-sky-400 border-sky-500/25",
     },
     {
-      key: "whatsapp",
-      label: t("whatsappLabel"),
-      value: APP_CONFIG.SUPPORT.WHATSAPP_NUMBER,
-      href: APP_CONFIG.SUPPORT.WHATSAPP_URL,
-      icon: "fab fa-whatsapp",
-      accent: "bg-emerald-500/15 text-emerald-400 border-emerald-500/25",
+      key: "telegram-channel",
+      label: t("telegramChannelLabel"),
+      value: APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_HANDLE,
+      href: APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_URL,
+      icon: "fas fa-bullhorn",
+      accent: "bg-cyan-500/15 text-cyan-400 border-cyan-500/25",
     },
   ];
 

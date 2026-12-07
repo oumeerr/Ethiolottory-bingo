@@ -377,6 +377,7 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     fastReply: "Fast Reply",
     emailSupport: "Email Support",
     telegramLabel: "Telegram",
+    telegramChannelLabel: "Telegram Channel",
     whatsappLabel: "WhatsApp",
 
     // AI Assistant
@@ -400,6 +401,8 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     depositRejectedNotif: "Deposit request ({amount} ETB) was rejected by admin.",
     withdrawalCompletedNotif: "Withdrawal ({amount} ETB) confirmed by admin.",
     withdrawalRefundedNotif: "Withdrawal ({amount} ETB) declined & refunded to your wallet.",
+    transferCompletedNotif: "Transfer ({amount} ETB) approved by admin and delivered.",
+    transferRefundedNotif: "Transfer ({amount} ETB) declined & refunded to your wallet.",
     proofApprovedNotif: "Payment proof {ref} approved!",
     proofRejectedNotif: "Payment proof {ref} rejected by admin.",
     phoneVerifiedNotif: "Your phone number has been verified by support!",
@@ -782,6 +785,7 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     fastReply: "ፈጣን ምላሽ",
     emailSupport: "ኢሜይል ድጋፍ",
     telegramLabel: "ቴሌግራም",
+    telegramChannelLabel: "የቴሌግራም ቻናል",
     whatsappLabel: "ዋትስአፕ",
 
     // AI Assistant
@@ -805,6 +809,8 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     depositRejectedNotif: "የገቢ ጥያቄ ({amount} ብር) በአስተዳዳሪ ውድቅ ተደርጓል።",
     withdrawalCompletedNotif: "የወጪ ጥያቄ ({amount} ብር) በአስተዳዳሪ ተረጋግጧል።",
     withdrawalRefundedNotif: "የወጪ ጥያቄ ({amount} ብር) ውድቅ ሆኖ ወደ ቦርሳዎ ተመልሷል።",
+    transferCompletedNotif: "ዝውውር ({amount} ብር) በአስተዳዳሪ ጸድቆ ተልኳል።",
+    transferRefundedNotif: "ዝውውር ({amount} ብር) ውድቅ ሆኖ ወደ ቦርሳዎ ተመልሷል።",
     proofApprovedNotif: "የክፍያ ማረጋገጫ {ref} ጸድቋል!",
     proofRejectedNotif: "የክፍያ ማረጋገጫ {ref} ውድቅ ተደርጓል።",
     phoneVerifiedNotif: "ስልክ ቁጥርዎ በድጋፍ ቡድን ተረጋግጧል!",
@@ -1187,6 +1193,7 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     fastReply: "Deebii Saffisaa",
     emailSupport: "Deeggarsa Iimeeyilii",
     telegramLabel: "Teelegiraam",
+    telegramChannelLabel: "Chaanaalii Teelegiraam",
     whatsappLabel: "Waatsaappii",
 
     // AI Assistant
@@ -1210,6 +1217,8 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
     depositRejectedNotif: "Gaaffiin galii ({amount} ETB) bulchaadhaan kufaa ta'eera.",
     withdrawalCompletedNotif: "Baasiin ({amount} ETB) bulchaadhaan mirkanaa'eera.",
     withdrawalRefundedNotif: "Baasiin ({amount} ETB) kufaa ta'ee gara waletii keetti deebi'eera.",
+    transferCompletedNotif: "Daddabarsi ({amount} ETB) bulchaadhaan mirkanaa'ee ergameera.",
+    transferRefundedNotif: "Daddabarsi ({amount} ETB) kufaa ta'ee gara waletii keetti deebi'eera.",
     proofApprovedNotif: "Ragaan kaffaltii {ref} mirkanaa'eera!",
     proofRejectedNotif: "Ragaan kaffaltii {ref} bulchaadhaan kufaa ta'eera.",
     phoneVerifiedNotif: "Lakkoofsi bilbila keessanii garee deeggarsaatiin mirkanaa'eera!",
@@ -1238,8 +1247,14 @@ export const FULL_TRANSLATIONS: Record<Language, Record<string, string>> = {
   },
 };
 
-export function createTranslator(lang: Language) {
-  return (key: string, vars?: Record<string, string | number>): string => {
+type TranslatorFn = (key: string, vars?: Record<string, string | number>) => string;
+const translatorCache = new Map<Language, TranslatorFn>();
+
+export function createTranslator(lang: Language): TranslatorFn {
+  const existing = translatorCache.get(lang);
+  if (existing) return existing;
+
+  const fn: TranslatorFn = (key: string, vars?: Record<string, string | number>): string => {
     const dict = FULL_TRANSLATIONS[lang] || FULL_TRANSLATIONS[Language.ENGLISH];
     let text = dict[key] ?? FULL_TRANSLATIONS[Language.ENGLISH][key] ?? key;
     if (vars) {
@@ -1249,4 +1264,6 @@ export function createTranslator(lang: Language) {
     }
     return text;
   };
+  translatorCache.set(lang, fn);
+  return fn;
 }

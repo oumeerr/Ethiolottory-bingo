@@ -824,28 +824,30 @@ const LoginView: React.FC<LoginViewProps> = ({
           <div className="grid grid-cols-3 gap-2">
             <a
               href={`mailto:${APP_CONFIG.SUPPORT.EMAIL}`}
-              className="flex flex-col items-center gap-1 py-2 px-1 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors"
+              className="flex flex-col items-center gap-1 py-2 px-1.5 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors min-w-0"
             >
               <i className="fas fa-envelope text-red-400 text-xs"></i>
-              <span className="text-[9px] font-bold text-white">{t("emailSupport")}</span>
+              <span className="text-[9px] font-bold text-white truncate max-w-full">{t("emailSupport")}</span>
             </a>
             <a
               href={APP_CONFIG.SUPPORT.TELEGRAM_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex flex-col items-center gap-1 py-2 px-1 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors"
+              title={t("telegramLabel")}
+              className="flex flex-col items-center gap-1 py-2 px-1.5 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors min-w-0"
             >
               <i className="fab fa-telegram-plane text-sky-400 text-xs"></i>
-              <span className="text-[9px] font-bold text-white">{APP_CONFIG.SUPPORT.TELEGRAM_HANDLE}</span>
+              <span className="text-[9px] font-bold text-white truncate max-w-full">{APP_CONFIG.SUPPORT.TELEGRAM_HANDLE}</span>
             </a>
             <a
-              href={APP_CONFIG.SUPPORT.WHATSAPP_URL}
+              href={APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex flex-col items-center gap-1 py-2 px-1 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors"
+              title={t("telegramChannelLabel")}
+              className="flex flex-col items-center gap-1 py-2 px-1.5 rounded-xl bg-[#0d1b2a] border border-white/5 hover:border-hb-gold/40 transition-colors min-w-0"
             >
-              <i className="fab fa-whatsapp text-emerald-400 text-xs"></i>
-              <span className="text-[9px] font-bold text-white">{t("whatsappLabel")}</span>
+              <i className="fas fa-bullhorn text-cyan-400 text-xs"></i>
+              <span className="text-[9px] font-bold text-white truncate max-w-full">{APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_HANDLE}</span>
             </a>
           </div>
         </div>
@@ -855,13 +857,6 @@ const LoginView: React.FC<LoginViewProps> = ({
           <br />
           {t("termsFooterLine2")}
         </p>
-        <a
-          href="/admin"
-          className="mt-3 inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-hb-muted/60 hover:text-hb-gold transition-colors"
-        >
-          <ShieldCheck className="w-3.5 h-3.5" />
-          {t("adminPortal")}
-        </a>
       </div>
     </div>
   );

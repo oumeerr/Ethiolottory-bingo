@@ -1,6 +1,6 @@
 import React from "react";
 import { View, Language, User } from "../types";
-import { APP_CONFIG } from "../config";
+import { APP_CONFIG, isAuthorizedAdminOrOwner } from "../config";
 import { getUserReferralId } from "../lib/utils";
 import { createTranslator, LANGUAGE_META } from "../services/i18n";
 
@@ -29,6 +29,10 @@ const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const t = createTranslator(currentLang);
   const langOptions = [Language.ENGLISH, Language.AMHARIC, Language.OROMOO];
+  const canAccessAdminTools = isAuthorizedAdminOrOwner(
+    user.email,
+    user.phone || user.mobile,
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex">
@@ -104,7 +108,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 label={t("profileSettings")}
                 onClick={() => onNavigate("profile")}
               />
-              {user.isAdmin && (
+              {canAccessAdminTools && (
                 <>
                   <SidebarLink
                     icon="fa-shield-alt"
@@ -224,20 +228,20 @@ const Sidebar: React.FC<SidebarProps> = ({
                 </div>
               </a>
               <a
-                href={APP_CONFIG.SUPPORT.WHATSAPP_URL}
+                href={APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex items-center gap-3 p-3 rounded-2xl bg-[#121212] border border-hb-border/50 hover:border-hb-gold/40 transition-colors"
               >
-                <div className="w-8 h-8 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
-                  <i className="fab fa-whatsapp text-xs"></i>
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/15 text-cyan-400 flex items-center justify-center shrink-0">
+                  <i className="fas fa-bullhorn text-xs"></i>
                 </div>
                 <div className="min-w-0">
                   <div className="text-[9px] font-black uppercase text-hb-muted">
-                    {t("whatsappLabel")}
+                    {t("telegramChannelLabel")}
                   </div>
                   <div className="text-[11px] font-bold text-white truncate">
-                    {APP_CONFIG.SUPPORT.WHATSAPP_NUMBER}
+                    {APP_CONFIG.SUPPORT.TELEGRAM_CHANNEL_HANDLE}
                   </div>
                 </div>
               </a>
