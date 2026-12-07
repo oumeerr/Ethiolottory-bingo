@@ -603,7 +603,7 @@ const resolveRecipient = async (rawIdentifier: string): Promise<ResolvedRecipien
   };
 };
 
-const createApp = async () => {
+const createApp = () => {
   const app = express();
   app.set("trust proxy", 1);
 
@@ -2977,30 +2977,10 @@ Guidelines:
     return next(err);
   });
 
-  if (!isProd && !isVercel) {
-    const vitePkg = "vite";
-    const { createServer: createViteServer } = (await import(
-      /* @vite-ignore */ vitePkg
-    )) as {
-      createServer: (opts: Record<string, unknown>) => Promise<ViteDevServer>;
-    };
-    const vite: ViteDevServer = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else if (isProd && !isVercel) {
-    const distPath = path.resolve(__dirname, "dist");
-    app.use(express.static(distPath));
-    app.get(/.*/, (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, "index.html"));
-    });
-  }
-
   return app;
 };
 
-const appPromise = createApp();
+const app = createApp();
 
 // Start HTTP server when executed directly (not imported by serverless adapter)
 const isDirectRun =
@@ -3009,16 +2989,36 @@ const isDirectRun =
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectRun) {
-  appPromise
-    .then((app) => {
-      app.listen(PORT, "0.0.0.0", () => {
-        console.log(`Server running on http://0.0.0.0:${PORT}`);
+  const start = async () => {
+    if (!isProd && !isVercel) {
+      const vitePkg = "vite";
+      const { createServer: createViteServer } = (await import(
+        /* @vite-ignore */ vitePkg
+      )) as {
+        createServer: (opts: Record<string, unknown>) => Promise<ViteDevServer>;
+      };
+      const vite: ViteDevServer = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
       });
-    })
-    .catch((err) => {
-      console.error("Failed to start server:", err);
-      process.exit(1);
+      app.use(vite.middlewares);
+    } else if (isProd && !isVercel) {
+      const distPath = path.resolve(__dirname, "dist");
+      app.use(express.static(distPath));
+      app.get(/.*/, (_req: Request, res: Response) => {
+        res.sendFile(path.join(distPath, "index.html"));
+      });
+    }
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on http://0.0.0.0:${PORT}`);
     });
+  };
+
+  start().catch((err) => {
+    console.error("Failed to start server:", err);
+    process.exit(1);
+  });
 }
 
-export default appPromise;
+export default app;
