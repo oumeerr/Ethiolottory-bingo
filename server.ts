@@ -24,21 +24,34 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === "production";
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 
-const supabaseUrl =
-  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
-const supabaseAnonKey =
-  process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "";
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const supabaseUrl = (
+  process.env.SUPABASE_URL ||
+  process.env.VITE_SUPABASE_URL ||
+  ""
+).trim();
+const supabaseAnonKey = (
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  ""
+).trim();
+const supabaseServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
 const isSupabaseReady =
   supabaseUrl.startsWith("http") &&
   Boolean(supabaseServiceKey) &&
   supabaseServiceKey !== "your_supabase_service_role_key";
 
-const supabase: SupabaseClient | null = isSupabaseReady
-  ? createClient(supabaseUrl, supabaseServiceKey)
-  : null;
+let supabase: SupabaseClient | null = null;
+if (isSupabaseReady) {
+  try {
+    supabase = createClient(supabaseUrl, supabaseServiceKey);
+  } catch (err) {
+    console.error("Failed to initialize Supabase client:", err);
+    supabase = null;
+  }
+}
 
 interface LocalProfile {
   id: string;
@@ -2937,14 +2950,19 @@ Guidelines:
     return next(err);
   });
 
-  if (!isProd && !process.env.VERCEL) {
-    const { createServer: createViteServer } = await import("vite");
+  if (!isProd && !isVercel) {
+    const vitePkg = "vite";
+    const { createServer: createViteServer } = (await import(
+      /* @vite-ignore */ vitePkg
+    )) as {
+      createServer: (opts: Record<string, unknown>) => Promise<ViteDevServer>;
+    };
     const vite: ViteDevServer = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
-  } else if (isProd) {
+  } else if (isProd && !isVercel) {
     const distPath = path.resolve(__dirname, "dist");
     app.use(express.static(distPath));
     app.get(/.*/, (_req: Request, res: Response) => {
@@ -2959,7 +2977,8 @@ const appPromise = createApp();
 
 // Start HTTP server when executed directly (not imported by serverless adapter)
 const isDirectRun =
-  process.argv[1] &&
+  !isVercel &&
+  Boolean(process.argv[1]) &&
   path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectRun) {

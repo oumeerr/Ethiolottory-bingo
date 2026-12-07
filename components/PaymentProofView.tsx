@@ -3,6 +3,7 @@ import { User, Language, PaymentProofItem } from "../types";
 import { createTranslator } from "../services/i18n";
 import { askCustomerAssistant } from "../services/geminiService";
 import { getUserReferralId } from "../lib/utils";
+import { safeReadJson } from "../lib/safeJson";
 import SupportChannels from "./SupportChannels";
 
 interface Message {
@@ -85,7 +86,7 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({
           receiptFilename: file.name,
         }),
       });
-      const data = await res.json();
+      const data = await safeReadJson<{ error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || "Submission failed");
       }

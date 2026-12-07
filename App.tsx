@@ -13,6 +13,7 @@ import { createTranslator, LANGUAGE_META } from "./services/i18n";
 import { isAuthorizedAdminOrOwner } from "./config";
 import { supabase } from "./services/supabaseClient";
 import { getUserReferralId } from "./lib/utils";
+import { safeReadJson } from "./lib/safeJson";
 import { soundEngine } from "./services/soundEngine";
 import Sidebar from "./components/Sidebar";
 import WalletView from "./components/WalletView";
@@ -159,14 +160,14 @@ const PlayerApp: React.FC = () => {
       const res = await fetch(`/api/player/sync/${effectiveUserId}`);
       const contentType = res.headers.get("content-type") || "";
       if (!res.ok || !contentType.includes("application/json")) return;
-      const data = (await res.json()) as {
+      const data = await safeReadJson<{
         profile?: SupabaseProfile & {
           phone_verified?: boolean;
           account_status?: "active" | "suspended" | "flagged";
         };
         transactions?: Transaction[];
         paymentProofs?: PaymentProofItem[];
-      };
+      }>(res);
 
       const incomingProfile = data.profile;
       const incomingTxs = Array.isArray(data.transactions) ? data.transactions : [];
@@ -471,7 +472,29 @@ const PlayerApp: React.FC = () => {
         const res = await fetch(`/api/game/state?${params.toString()}`);
         const contentType = res.headers.get("content-type") || "";
         if (!res.ok || !contentType.includes("application/json") || cancelled) return;
-        const data = await res.json();
+        const data = await safeReadJson<{
+          roundNumber?: number;
+          status?: GameLobbyState["status"];
+          countdown_end?: string | null;
+          secondsRemaining?: number;
+          players?: number;
+          totalCardsStaked?: number;
+          activeRound?: GameLobbyState["activeRound"];
+          joinedRoundState?: {
+            roundNumber: number;
+            status: string;
+            startedAt: number;
+            playerCount?: number;
+          };
+          userActiveRound?: {
+            roundNumber: number;
+            cardIds: number[];
+            betAmount: number;
+            mode: "classic" | "mini";
+            startedAt: number;
+            playerCount?: number;
+          } | null;
+        }>(res);
         if (cancelled) return;
 
         setGameState({
@@ -766,7 +789,12 @@ const PlayerApp: React.FC = () => {
         }),
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = await safeReadJson<{
+          roundNumber?: number;
+          countdown_end?: string | null;
+          secondsRemaining?: number;
+          players?: number;
+        }>(res);
         setGameState((prev) => ({
           ...prev,
           roundNumber: data.roundNumber ?? prev.roundNumber,

@@ -3,6 +3,7 @@ import { supabase } from "../services/supabaseClient";
 import { Language, SupabaseProfile } from "../types";
 import { APP_CONFIG } from "../config";
 import { createTranslator, LANGUAGE_META } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 import { Eye, EyeOff, Hash, Mail, Phone, Lock, ShieldCheck, ArrowRight, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
 
 interface LoginViewProps {
@@ -101,7 +102,7 @@ const LoginView: React.FC<LoginViewProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ identifier, password }),
       });
-      const result = await res.json();
+      const result = await safeReadJson<{ error?: string; profile?: SupabaseProfile }>(res);
       if (!res.ok) {
         throw new Error(result.error || "User not found or incorrect information");
       }
@@ -169,7 +170,7 @@ const LoginView: React.FC<LoginViewProps> = ({
           referralCode: referralCode.trim() || undefined,
         }),
       });
-      const regData = await regRes.json();
+      const regData = await safeReadJson<{ error?: string; profile?: SupabaseProfile }>(regRes);
       if (!regRes.ok) {
         throw new Error(regData.error || "Registration failed");
       }
@@ -205,9 +206,9 @@ const LoginView: React.FC<LoginViewProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ identifier }),
       });
-      const checkData = await checkRes.json();
+      const checkData = await safeReadJson<{ exists?: boolean; error?: string }>(checkRes);
       if (!checkRes.ok || !checkData.exists) {
-        throw new Error("No account matched these credentials");
+        throw new Error(checkData.error || "No account matched these credentials");
       }
 
       const otpRes = await fetch("/api/auth/send-otp", {
@@ -215,7 +216,7 @@ const LoginView: React.FC<LoginViewProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ identifier }),
       });
-      const otpData = await otpRes.json().catch(() => ({}));
+      const otpData = await safeReadJson<{ devOtp?: string }>(otpRes).catch(() => ({} as { devOtp?: string }));
 
       setSuccess(
         otpData.devOtp
@@ -251,7 +252,7 @@ const LoginView: React.FC<LoginViewProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ identifier, password }),
       });
-      const data = await res.json();
+      const data = await safeReadJson<{ error?: string }>(res);
       if (!res.ok) throw new Error(data.error || "Could not update password.");
 
       setSuccess(t("loginSuccessMsg"));
@@ -301,7 +302,7 @@ const LoginView: React.FC<LoginViewProps> = ({
             referralCode: referralCode.trim(),
           }),
         });
-        const regData = await regRes.json();
+        const regData = await safeReadJson<{ error?: string; profile?: SupabaseProfile }>(regRes);
         if (!regRes.ok) throw new Error(regData.error || "Registration failed");
         const profileData = regData.profile as SupabaseProfile;
 

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { User, DBTable } from "../types";
 import { isAuthorizedAdminOrOwner } from "../config";
 import { adminLoginWithCredentials, getAdminSession } from "../services/adminApi";
+import { safeReadJson } from "../lib/safeJson";
 
 interface SqlAdminViewProps {
   user: User;
@@ -76,7 +77,10 @@ const SqlAdminView: React.FC<SqlAdminViewProps> = ({ user }) => {
         credentials: "include",
         body: JSON.stringify({ query }),
       });
-      const data = await response.json();
+      const data = await safeReadJson<{
+        error?: string;
+        result?: Array<Record<string, unknown>>;
+      }>(response);
       if (response.status === 401 || response.status === 403) {
         setHasAdminSession(false);
         throw new Error(data.error || "Admin verification required.");

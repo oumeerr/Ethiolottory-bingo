@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Language, User, Transaction } from "../types";
 import { APP_CONFIG } from "../config";
 import { getUserReferralId, buildInviteLink } from "../lib/utils";
+import { safeReadJson } from "../lib/safeJson";
 import { createTranslator } from "../services/i18n";
 
 interface WalletViewProps {
@@ -244,13 +245,20 @@ const WalletView: React.FC<WalletViewProps> = ({
           senderId: user.telegram_id,
         }),
       });
-      const data = await res.json();
+      const data = await safeReadJson<{
+        error?: string;
+        recipient?: {
+          username: string;
+          maskedPhone: string;
+          verified: boolean;
+        };
+      }>(res);
       if (!res.ok) {
         setVerifiedRecipient(null);
         setRecipientLookupError(data.error || "Recipient not found");
         return;
       }
-      setVerifiedRecipient(data.recipient);
+      setVerifiedRecipient(data.recipient || null);
     } catch {
       setVerifiedRecipient(null);
       setRecipientLookupError("Connection error");
@@ -341,7 +349,16 @@ const WalletView: React.FC<WalletViewProps> = ({
         }),
       });
 
-      const result = await response.json();
+      const result = await safeReadJson<{
+        error?: string;
+        transaction?: { id?: string | number };
+        recipientUsername?: string;
+        recipientPhone?: string;
+        balance?: number;
+        feeAmount?: number;
+        totalDeducted?: number;
+        newBalance?: number;
+      }>(response);
       if (!response.ok) throw new Error(result.error || "Transaction failed");
 
       const serverTxId = result.transaction?.id
@@ -1189,7 +1206,12 @@ const WalletView: React.FC<WalletViewProps> = ({
                           referralCode: inviteCodeInput.trim(),
                         }),
                       });
-                      const data = await res.json();
+                      const data = await safeReadJson<{
+                        error?: string;
+                        bonus_balance?: number;
+                        referrer_id?: number;
+                        referrerUsername?: string;
+                      }>(res);
                       if (!res.ok) {
                         showWalletNotice("error", data.error || "Could not apply invitation code");
                         return;

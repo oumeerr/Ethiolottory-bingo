@@ -4,6 +4,7 @@ import { APP_CONFIG } from "../config";
 import { generateCard, generateMiniCard } from "../services/constants";
 import { soundEngine } from "../services/soundEngine";
 import { createTranslator } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 import WinnerCelebrationModal from "./WinnerCelebrationModal";
 import CalledNumbersMiniTable, { getBingoBallInfo } from "./CalledNumbersMiniTable";
 
@@ -244,7 +245,10 @@ const GameView: React.FC<GameViewProps> = ({
         });
 
         if (res.status === 409) {
-          const conflictData = await res.json();
+          const conflictData = await safeReadJson<{
+            winningCardIds?: number[];
+            winner?: string;
+          }>(res);
           setWinnings(0);
           setWinningCardIds(conflictData.winningCardIds || []);
           setWinner(conflictData.winner || "Another Player");
@@ -356,7 +360,15 @@ const GameView: React.FC<GameViewProps> = ({
         try {
           const res = await fetch(`/api/game/round/${roundNumber}?mode=${mode}`);
           if (!res.ok || cancelled) return;
-          const data = await res.json();
+          const data = await safeReadJson<{
+            playerCount?: number;
+            totalStakePool?: number;
+            drawnNumbers?: number[];
+            status?: string;
+            winnerId?: number | string;
+            winner?: string;
+            winningCardIds?: number[];
+          }>(res);
           if (cancelled) return;
 
           if (typeof data.playerCount === "number" && data.playerCount > 0) {

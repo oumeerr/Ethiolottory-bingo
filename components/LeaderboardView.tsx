@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { RefreshCw } from "lucide-react";
 import { Language } from "../types";
 import { createTranslator } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 
 interface LeaderboardEntry {
   telegramId: number;
@@ -129,14 +130,15 @@ const LeaderboardView: React.FC<LeaderboardViewProps> = ({ lang, onPlay }) => {
         cache: "no-store",
         signal: controller.signal,
       });
-      if (!res.ok) {
-        throw new Error(`Failed to sync leaderboard (${res.status})`);
-      }
-      const data = (await res.json()) as {
+      const data = await safeReadJson<{
         players?: ApiLeaderboardPlayer[];
         recentHistory?: RecentWinnerItem[];
         syncedAt?: string;
-      };
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to sync leaderboard (${res.status})`);
+      }
 
       if (!mountedRef.current) return;
       setRawPlayers(data.players || []);

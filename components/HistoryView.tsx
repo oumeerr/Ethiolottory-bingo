@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { generateCard, generateMiniCard } from "../services/constants";
 import { Language, User } from "../types";
 import { createTranslator } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 import CalledNumbersMiniTable from "./CalledNumbersMiniTable";
 
 interface HistoryViewProps {
@@ -41,7 +42,7 @@ const HistoryView: React.FC<HistoryViewProps> = ({ user, lang }) => {
 
   useEffect(() => {
     fetch(`/api/history/${user.telegram_id}`)
-      .then((res) => res.json())
+      .then((res) => safeReadJson<{ games?: GameHistory[] }>(res))
       .then((data) => {
         const formattedHistory = (data.games || []).map((g: GameHistory) => ({
           id: `#HB-${g.id.substring(0, 4).toUpperCase()}`,

@@ -4,6 +4,7 @@ import { generateCard, generateMiniCard } from "../services/constants";
 import { APP_CONFIG } from "../config";
 import { supabase } from "../services/supabaseClient";
 import { createTranslator } from "../services/i18n";
+import { safeReadJson } from "../lib/safeJson";
 
 interface CardSelectionViewProps {
   betAmount: number;
@@ -74,7 +75,10 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
         try {
           const res = await fetch("/api/stakes");
           if (res.ok) {
-            const data = await res.json();
+            const data = await safeReadJson<{
+              stakes?: Array<{ card_id: number; user_id: string | number }>;
+              roundNumber?: number;
+            }>(res);
             if (Array.isArray(data.stakes)) {
               const stakes: Record<number, string> = {};
               const myIds = new Set<number>();
@@ -181,12 +185,10 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
         }),
       });
 
+      const data = await safeReadJson<{ error?: string; roundNumber?: number }>(res);
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Stake failed");
+        throw new Error(data.error || "Stake failed");
       }
-
-      const data = await res.json();
       if (data.roundNumber) {
         setStakedRound(data.roundNumber);
       }
