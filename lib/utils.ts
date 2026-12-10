@@ -41,6 +41,8 @@ export function getUserReferralId(user: {
   return String(10000 + Math.abs(hash));
 }
 
-export function buildInviteLink(referralId: string): string {
-  return `https://ethiolottory-bingo.vercel.app/?ref=${referralId}&user_id=${referralId}`;
+export function buildInviteLink(referralId?: string | number): string {
+  const base = "https://ethiolottory-bingo-829991465529.europe-west2.run.app";
+  const idStr = String(referralId || "").trim();
+  return idStr ? `${base}/?ref=${idStr}&user_id=${idStr}` : `${base}/`;
 }

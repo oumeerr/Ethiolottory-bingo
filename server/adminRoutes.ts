@@ -9,7 +9,7 @@ import {
   getAuthorizedAdminRole,
   isAuthorizedAdminOrOwner,
   isAuthorizedAdminPhone,
-} from "../config";
+} from "../config.ts";
 import type {
   AdminActiveRoundItem,
   AdminActivityItem,
@@ -26,7 +26,7 @@ import type {
   AdminUserRecord,
   DailySeriesPoint,
   ServiceHealthItem,
-} from "../types/admin";
+} from "../types/admin.ts";
 
 
 export const ADMIN_ROLE_PERMISSIONS: Record<AdminRole, AdminPermission[]> = {
@@ -1512,8 +1512,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       const schema = z.object({
         account_status: z.enum(["active", "suspended", "flagged"]).optional(),
         phone_verified: z.boolean().optional(),
-        balance_adjustment: z.number().min(-100000).max(100000).optional(),
-        bonus_adjustment: z.number().min(-100000).max(100000).optional(),
+        balance_adjustment: z.number().min(-1000000).max(1000000).optional(),
+        balance_set: z.number().min(0).max(10000000).optional(),
+        bonus_adjustment: z.number().min(-1000000).max(1000000).optional(),
+        bonus_set: z.number().min(0).max(10000000).optional(),
         mark_deposited: z.boolean().optional(),
         adjustment_note: z.string().max(300).optional(),
       });
@@ -1529,9 +1531,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
       try {
         const nowIso = new Date().toISOString();
-        const balDelta = Number(parsed.data.balance_adjustment || 0);
-        const bonusDelta = Number(parsed.data.bonus_adjustment || 0);
-        const adjNote = parsed.data.adjustment_note?.trim() || "Admin account adjustment";
+        const adjNote = parsed.data.adjustment_note?.trim() || "Admin direct adjustment";
 
         if (ctx.supabase) {
           const { data: existing, error: fetchErr } = await ctx.supabase
@@ -1555,15 +1555,33 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           }
 
           let nextBalance = Number(existing.balance || 0);
-          let nextBonus = Number(existing.bonus_balance || 0);
-          if (balDelta !== 0) {
+          let balDelta = 0;
+          if (parsed.data.balance_set !== undefined) {
+            const targetBal = Math.max(0, Number(Number(parsed.data.balance_set).toFixed(2)));
+            balDelta = Number((targetBal - nextBalance).toFixed(2));
+            nextBalance = targetBal;
+            updates.balance = nextBalance;
+            if (balDelta > 0 && parsed.data.mark_deposited) {
+              updates.has_deposited = true;
+            }
+          } else if (parsed.data.balance_adjustment !== undefined && parsed.data.balance_adjustment !== 0) {
+            balDelta = Number(parsed.data.balance_adjustment);
             nextBalance = Math.max(0, Number((nextBalance + balDelta).toFixed(2)));
             updates.balance = nextBalance;
             if (balDelta > 0 && parsed.data.mark_deposited) {
               updates.has_deposited = true;
             }
           }
-          if (bonusDelta !== 0) {
+
+          let nextBonus = Number(existing.bonus_balance || 0);
+          let bonusDelta = 0;
+          if (parsed.data.bonus_set !== undefined) {
+            const targetBon = Math.max(0, Number(Number(parsed.data.bonus_set).toFixed(2)));
+            bonusDelta = Number((targetBon - nextBonus).toFixed(2));
+            nextBonus = targetBon;
+            updates.bonus_balance = nextBonus;
+          } else if (parsed.data.bonus_adjustment !== undefined && parsed.data.bonus_adjustment !== 0) {
+            bonusDelta = Number(parsed.data.bonus_adjustment);
             nextBonus = Math.max(0, Number((nextBonus + bonusDelta).toFixed(2)));
             updates.bonus_balance = nextBonus;
           }
@@ -1593,7 +1611,11 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                 metadata: {
                   reason: adjNote,
                   adminAdjusted: true,
+                  internalOnly: true,
+                  previousBalance: existing.balance,
+                  newBalance: nextBalance,
                   delta: balDelta,
+                  adjustedBy: req.adminUser!.email,
                 },
               },
             ]);
@@ -1614,11 +1636,26 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                 metadata: {
                   reason: adjNote,
                   adminAdjusted: true,
+                  internalOnly: true,
+                  previousBonusBalance: existing.bonus_balance,
+                  newBonusBalance: nextBonus,
                   delta: bonusDelta,
+                  adjustedBy: req.adminUser!.email,
                 },
               },
             ]);
           }
+
+          await recordAuditLog(
+            req,
+            req.adminUser!,
+            "user.updated",
+            "profile",
+            String(telegramId),
+            { ...parsed.data, previousBalance: existing.balance, newBalance: nextBalance, delta: balDelta },
+          );
+
+          return res.status(200).json({ success: true, newBalance: nextBalance, newBonusBalance: nextBonus });
         } else {
           const prof = ctx.localProfiles.find((p) => p.telegram_id === telegramId);
           if (!prof) return res.status(404).json({ error: "User not found." });
@@ -1631,11 +1668,42 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           if (parsed.data.mark_deposited !== undefined) {
             prof.has_deposited = parsed.data.mark_deposited;
           }
-          if (balDelta !== 0) {
-            prof.balance = Math.max(0, Number((prof.balance + balDelta).toFixed(2)));
+
+          const prevBal = prof.balance;
+          let nextBalance = Number(prof.balance || 0);
+          let balDelta = 0;
+          if (parsed.data.balance_set !== undefined) {
+            const targetBal = Math.max(0, Number(Number(parsed.data.balance_set).toFixed(2)));
+            balDelta = Number((targetBal - nextBalance).toFixed(2));
+            nextBalance = targetBal;
+            prof.balance = nextBalance;
             if (balDelta > 0 && parsed.data.mark_deposited) {
               prof.has_deposited = true;
             }
+          } else if (parsed.data.balance_adjustment !== undefined && parsed.data.balance_adjustment !== 0) {
+            balDelta = Number(parsed.data.balance_adjustment);
+            nextBalance = Math.max(0, Number((nextBalance + balDelta).toFixed(2)));
+            prof.balance = nextBalance;
+            if (balDelta > 0 && parsed.data.mark_deposited) {
+              prof.has_deposited = true;
+            }
+          }
+
+          const prevBon = prof.bonus_balance;
+          let nextBonus = Number(prof.bonus_balance || 0);
+          let bonusDelta = 0;
+          if (parsed.data.bonus_set !== undefined) {
+            const targetBon = Math.max(0, Number(Number(parsed.data.bonus_set).toFixed(2)));
+            bonusDelta = Number((targetBon - nextBonus).toFixed(2));
+            nextBonus = targetBon;
+            prof.bonus_balance = nextBonus;
+          } else if (parsed.data.bonus_adjustment !== undefined && parsed.data.bonus_adjustment !== 0) {
+            bonusDelta = Number(parsed.data.bonus_adjustment);
+            nextBonus = Math.max(0, Number((nextBonus + bonusDelta).toFixed(2)));
+            prof.bonus_balance = nextBonus;
+          }
+
+          if (balDelta !== 0) {
             ctx.localTransactions.unshift({
               id: `tx-adm-${Date.now()}`,
               user_id: telegramId,
@@ -1646,12 +1714,19 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               reconciled_by: req.adminUser!.email,
               reconciled_at: nowIso,
               reconciliation_note: adjNote,
-              metadata: { reason: adjNote, adminAdjusted: true, delta: balDelta },
+              metadata: {
+                reason: adjNote,
+                adminAdjusted: true,
+                internalOnly: true,
+                previousBalance: prevBal,
+                newBalance: nextBalance,
+                delta: balDelta,
+                adjustedBy: req.adminUser!.email,
+              },
               created_at: nowIso,
             });
           }
           if (bonusDelta !== 0) {
-            prof.bonus_balance = Math.max(0, Number((prof.bonus_balance + bonusDelta).toFixed(2)));
             ctx.localTransactions.unshift({
               id: `tx-bon-${Date.now()}`,
               user_id: telegramId,
@@ -1662,22 +1737,30 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               reconciled_by: req.adminUser!.email,
               reconciled_at: nowIso,
               reconciliation_note: adjNote,
-              metadata: { reason: adjNote, adminAdjusted: true, delta: bonusDelta },
+              metadata: {
+                reason: adjNote,
+                adminAdjusted: true,
+                internalOnly: true,
+                previousBonusBalance: prevBon,
+                newBonusBalance: nextBonus,
+                delta: bonusDelta,
+                adjustedBy: req.adminUser!.email,
+              },
               created_at: nowIso,
             });
           }
+
+          await recordAuditLog(
+            req,
+            req.adminUser!,
+            "user.updated",
+            "profile",
+            String(telegramId),
+            { ...parsed.data, previousBalance: prevBal, newBalance: nextBalance, delta: balDelta },
+          );
+
+          return res.status(200).json({ success: true, newBalance: nextBalance, newBonusBalance: nextBonus });
         }
-
-        await recordAuditLog(
-          req,
-          req.adminUser!,
-          "user.updated",
-          "profile",
-          String(telegramId),
-          parsed.data,
-        );
-
-        return res.status(200).json({ success: true });
       } catch (err) {
         console.error("Admin update user error:", err);
         return res.status(500).json({ error: "Failed to update user account." });
@@ -1689,8 +1772,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
     "/api/admin/users/:telegramId",
     requireAdmin("users:write"),
     async (req: AdminRequest, res: Response) => {
-      if (req.adminUser!.role !== "super_admin") {
-        return res.status(403).json({ error: "Only super_admin can permanently delete player accounts." });
+      if (req.adminUser!.role !== "super_admin" && req.adminUser!.role !== "admin") {
+        return res.status(403).json({ error: "Only admins can permanently delete player accounts." });
       }
 
       const telegramId = Number(req.params.telegramId);
@@ -2307,6 +2390,199 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
       } catch (err) {
         console.error("Admin reconcile transaction error:", err);
         return res.status(500).json({ error: "Failed to reconcile transaction." });
+      }
+    },
+  );
+
+  // Clear and Select History (Batch delete / selective or full reset)
+  app.post(
+    "/api/admin/history/clear",
+    requireAdmin("transactions:reconcile"),
+    async (req: AdminRequest, res: Response) => {
+      const schema = z.object({
+        userId: z.number().int().positive().optional(),
+        types: z.array(z.string()).optional(),
+        clearAllTransactions: z.boolean().optional(),
+        clearGameHistory: z.boolean().optional(),
+        clearPaymentProofs: z.boolean().optional(),
+        transactionIds: z.array(z.string()).optional(),
+      });
+
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid clear history payload." });
+      }
+
+      const {
+        userId,
+        types,
+        clearAllTransactions,
+        clearGameHistory,
+        clearPaymentProofs,
+        transactionIds,
+      } = parsed.data;
+
+      let clearedTxCount = 0;
+      let clearedGameCount = 0;
+      let clearedProofCount = 0;
+
+      try {
+        let resolvedUserId = userId;
+        if (userId) {
+          if (ctx.supabase) {
+            const { data: matchedProf } = await ctx.supabase
+              .from("profiles")
+              .select("telegram_id")
+              .or(`telegram_id.eq.${userId},referral_id.eq.${userId}`)
+              .maybeSingle();
+            if (matchedProf?.telegram_id) {
+              resolvedUserId = Number(matchedProf.telegram_id);
+            }
+          } else {
+            const matchedLocal = ctx.localProfiles.find(
+              (p) => p.telegram_id === userId || String(p.referral_id) === String(userId),
+            );
+            if (matchedLocal) {
+              resolvedUserId = matchedLocal.telegram_id;
+            }
+          }
+        }
+
+        if (ctx.supabase) {
+          // 1. Transactions
+          if (Array.isArray(transactionIds) && transactionIds.length > 0) {
+            const { error: txErr, count } = await ctx.supabase
+              .from("transactions")
+              .delete({ count: "exact" })
+              .in("id", transactionIds);
+            if (txErr) throw txErr;
+            clearedTxCount = count ?? transactionIds.length;
+          } else if (clearAllTransactions || (Array.isArray(types) && types.length > 0)) {
+            let query = ctx.supabase.from("transactions").delete({ count: "exact" });
+            if (resolvedUserId) {
+              query = query.eq("user_id", resolvedUserId);
+            } else {
+              query = query.neq("id", "00000000-0000-0000-0000-000000000000");
+            }
+            if (!clearAllTransactions && Array.isArray(types) && types.length > 0) {
+              const expandedTypes = new Set(types);
+              if (expandedTypes.has("withdrawal")) expandedTypes.add("withdraw");
+              if (expandedTypes.has("withdraw")) expandedTypes.add("withdrawal");
+              query = query.in("type", Array.from(expandedTypes));
+            }
+            const { error: txErr, count } = await query;
+            if (txErr) throw txErr;
+            clearedTxCount = count ?? 0;
+          }
+
+          // 2. Game History
+          if (clearGameHistory) {
+            let gameQuery = ctx.supabase.from("game_history").delete({ count: "exact" });
+            if (resolvedUserId) {
+              gameQuery = gameQuery.eq("winner_id", resolvedUserId);
+            } else {
+              gameQuery = gameQuery.neq("id", "00000000-0000-0000-0000-000000000000");
+            }
+            const { error: gErr, count } = await gameQuery;
+            if (gErr) throw gErr;
+            clearedGameCount = count ?? 0;
+          }
+
+          // 3. Payment Proofs
+          if (clearPaymentProofs) {
+            let proofQuery = ctx.supabase.from("payment_proofs").delete({ count: "exact" });
+            if (resolvedUserId) {
+              proofQuery = proofQuery.eq("user_id", resolvedUserId);
+            } else {
+              proofQuery = proofQuery.neq("id", "00000000-0000-0000-0000-000000000000");
+            }
+            const { error: pErr, count } = await proofQuery;
+            if (pErr) throw pErr;
+            clearedProofCount = count ?? 0;
+          }
+        } else {
+          // Local storage cleanup
+          // 1. Transactions
+          if (Array.isArray(transactionIds) && transactionIds.length > 0) {
+            const idSet = new Set(transactionIds);
+            const initialLen = ctx.localTransactions.length;
+            for (let i = ctx.localTransactions.length - 1; i >= 0; i--) {
+              if (idSet.has(String(ctx.localTransactions[i].id))) {
+                ctx.localTransactions.splice(i, 1);
+              }
+            }
+            clearedTxCount = initialLen - ctx.localTransactions.length;
+          } else if (clearAllTransactions || (Array.isArray(types) && types.length > 0)) {
+            const expandedTypes = types ? new Set(types) : null;
+            if (expandedTypes?.has("withdrawal")) expandedTypes.add("withdraw");
+            if (expandedTypes?.has("withdraw")) expandedTypes.add("withdrawal");
+
+            const initialLen = ctx.localTransactions.length;
+            for (let i = ctx.localTransactions.length - 1; i >= 0; i--) {
+              const tx = ctx.localTransactions[i];
+              const matchesUser = !resolvedUserId || Number(tx.user_id) === resolvedUserId;
+              const matchesType = clearAllTransactions || (expandedTypes && expandedTypes.has(String(tx.type)));
+              if (matchesUser && matchesType) {
+                ctx.localTransactions.splice(i, 1);
+              }
+            }
+            clearedTxCount = initialLen - ctx.localTransactions.length;
+          }
+
+          // 2. Game History
+          if (clearGameHistory) {
+            const initialLen = ctx.localGames.length;
+            for (let i = ctx.localGames.length - 1; i >= 0; i--) {
+              if (!resolvedUserId || ctx.localGames[i].winner_id === resolvedUserId) {
+                ctx.localGames.splice(i, 1);
+              }
+            }
+            clearedGameCount = initialLen - ctx.localGames.length;
+          }
+
+          // 3. Payment Proofs
+          if (clearPaymentProofs) {
+            const initialLen = ctx.localPaymentProofs.length;
+            for (let i = ctx.localPaymentProofs.length - 1; i >= 0; i--) {
+              if (!resolvedUserId || Number(ctx.localPaymentProofs[i].user_id) === resolvedUserId) {
+                ctx.localPaymentProofs.splice(i, 1);
+              }
+            }
+            clearedProofCount = initialLen - ctx.localPaymentProofs.length;
+          }
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "history.cleared",
+          "history",
+          userId ? String(userId) : "all",
+          {
+            userId,
+            types,
+            clearAllTransactions,
+            clearGameHistory,
+            clearPaymentProofs,
+            transactionIdsCount: transactionIds?.length,
+            clearedTxCount,
+            clearedGameCount,
+            clearedProofCount,
+            clearedBy: req.adminUser!.email,
+          },
+        );
+
+        return res.status(200).json({
+          success: true,
+          message: "History cleared successfully.",
+          clearedTxCount,
+          clearedGameCount,
+          clearedProofCount,
+          totalCleared: clearedTxCount + clearedGameCount + clearedProofCount,
+        });
+      } catch (err) {
+        console.error("Admin clear history error:", err);
+        return res.status(500).json({ error: "Failed to clear history." });
       }
     },
   );

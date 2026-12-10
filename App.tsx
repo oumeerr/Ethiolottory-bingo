@@ -158,6 +158,31 @@ const PlayerApp: React.FC = () => {
 
     try {
       const res = await fetch(`/api/player/sync/${effectiveUserId}`);
+      if (res.status === 404) {
+        setIsAuthenticated(false);
+        setSyncedTransactions([]);
+        setSyncedPaymentProofs([]);
+        setUser({
+          id: "guest",
+          telegram_id: 0,
+          username: "Guest_Player",
+          mobile: "",
+          phone: "",
+          email: undefined,
+          balance: 25,
+          bonus_balance: 0,
+          games_played: 0,
+          games_won: 0,
+          games_won_after_deposit: 0,
+          has_deposited: false,
+          referrals: 0,
+          phone_verified: false,
+          account_status: "active",
+          photo: "https://api.dicebear.com/7.x/avataaars/svg?seed=Guest",
+        });
+        showLiveNotification("error", "Your account has been deleted or is no longer registered.");
+        return;
+      }
       const contentType = res.headers.get("content-type") || "";
       if (!res.ok || !contentType.includes("application/json")) return;
       const data = await safeReadJson<{
@@ -254,37 +279,19 @@ const PlayerApp: React.FC = () => {
             }
           }
 
+          // Direct balance sync notification (from admin edit or game winnings)
           if (!txNotifiedBalance && Math.abs(nextBal - prevSnap.balance) >= 0.01) {
-            const recentAdminAdj = incomingTxs.find(
-              (t) =>
-                t.reconciled_at &&
-                (t.payment_provider === "Admin Adjustment" ||
-                  t.metadata?.reason ||
-                  t.reconciliation_note) &&
-                Date.now() - new Date(t.reconciled_at).getTime() < 20_000,
+            showLiveNotification(
+              nextBal > prevSnap.balance ? "success" : "warning",
+              tr("balanceUpdatedNotif", { balance: nextBal.toLocaleString() }),
             );
-            if (recentAdminAdj) {
-              showLiveNotification(
-                nextBal > prevSnap.balance ? "success" : "warning",
-                tr("balanceUpdatedNotif", { balance: nextBal.toLocaleString() }),
-              );
-            }
           }
 
           if (Math.abs(nextBon - prevSnap.bonus_balance) >= 0.01) {
-            const recentBonusAdj = incomingTxs.find(
-              (t) =>
-                t.type === "referral_bonus" &&
-                t.payment_provider === "Admin Bonus" &&
-                t.reconciled_at &&
-                Date.now() - new Date(t.reconciled_at).getTime() < 20_000,
+            showLiveNotification(
+              "success",
+              tr("bonusUpdatedNotif", { bonus: nextBon.toLocaleString() }),
             );
-            if (recentBonusAdj) {
-              showLiveNotification(
-                "success",
-                tr("bonusUpdatedNotif", { bonus: nextBon.toLocaleString() }),
-              );
-            }
           }
 
           if (!prevSnap.phone_verified && nextVerified) {
@@ -348,7 +355,36 @@ const PlayerApp: React.FC = () => {
         });
       }
 
-      setSyncedTransactions(incomingTxs);
+      const playerOnlyTxs = incomingTxs.filter((tx) => {
+        const meta = (tx.metadata || {}) as Record<string, unknown>;
+        if (meta.adminAdjusted || meta.internalOnly) return false;
+        const prov = String(
+          tx.payment_provider || meta.provider || meta.method || meta.bank || "",
+        ).toLowerCase();
+        if (prov.includes("admin")) return false;
+        const tType = String(tx.type || "").toLowerCase();
+        if (tType === "admin_adjustment" || tType.includes("admin")) return false;
+        const reason = String(meta.reason || tx.reconciliation_note || "").toLowerCase();
+        if (
+          reason.includes("admin adjustment") ||
+          reason.includes("admin manual") ||
+          reason.includes("admin bonus")
+        ) {
+          return false;
+        }
+        const allowed = new Set([
+          "deposit",
+          "withdraw",
+          "withdrawal",
+          "transfer",
+          "bonus",
+          "referral_bonus",
+          "game_reward",
+        ]);
+        return allowed.has(tType);
+      });
+
+      setSyncedTransactions(playerOnlyTxs);
       setSyncedPaymentProofs(incomingProofs);
     } catch {
       // Silent retry on next poll tick
@@ -459,7 +495,17 @@ const PlayerApp: React.FC = () => {
     if (!isAuthenticated) return;
 
     let cancelled = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
+
     const syncGameState = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
         const params = new URLSearchParams();
         if (joinedMatch?.roundNumber) {
@@ -469,7 +515,9 @@ const PlayerApp: React.FC = () => {
         if (effectiveUserId) {
           params.set("userId", String(effectiveUserId));
         }
-        const res = await fetch(`/api/game/state?${params.toString()}`);
+        const res = await fetch(`/api/game/state?${params.toString()}`, {
+          signal: controller.signal,
+        });
         const contentType = res.headers.get("content-type") || "";
         if (!res.ok || !contentType.includes("application/json") || cancelled) return;
         const data = await safeReadJson<{
@@ -557,16 +605,24 @@ const PlayerApp: React.FC = () => {
           setViewStack(["home", "game"]);
           setSidebarOpen(false);
         }
-      } catch (err) {
-        console.error("Failed to sync shared game state:", err);
+      } catch {
+        // Silent retry on next poll tick during transient network errors or server restarts
+      } finally {
+        inFlight = false;
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
     };
 
-    syncGameState();
-    const interval = setInterval(syncGameState, 1000);
+    void syncGameState();
+    const interval = setInterval(() => {
+      void syncGameState();
+    }, 1000);
     return () => {
       cancelled = true;
       clearInterval(interval);
+      activeController?.abort();
     };
   }, [isAuthenticated, joinedMatch, isGameActive, user.telegram_id, user.id]);
 

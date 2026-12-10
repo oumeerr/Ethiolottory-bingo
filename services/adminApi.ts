@@ -175,11 +175,13 @@ export async function updateAdminUser(
     account_status?: "active" | "suspended" | "flagged";
     phone_verified?: boolean;
     balance_adjustment?: number;
+    balance_set?: number;
     bonus_adjustment?: number;
+    bonus_set?: number;
     mark_deposited?: boolean;
     adjustment_note?: string;
   },
-): Promise<{ success: boolean }> {
+): Promise<{ success: boolean; newBalance?: number; newBonusBalance?: number }> {
   return adminFetch(`/api/admin/users/${telegramId}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
@@ -246,6 +248,27 @@ export async function reconcileAdminTransaction(
 ): Promise<{ success: boolean }> {
   return adminFetch(`/api/admin/transactions/${encodeURIComponent(txId)}/reconcile`, {
     method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function clearAdminHistory(payload: {
+  userId?: number;
+  types?: string[];
+  clearAllTransactions?: boolean;
+  clearGameHistory?: boolean;
+  clearPaymentProofs?: boolean;
+  transactionIds?: string[];
+}): Promise<{
+  success: boolean;
+  message: string;
+  clearedTxCount?: number;
+  clearedGameCount?: number;
+  clearedProofCount?: number;
+  totalCleared?: number;
+}> {
+  return adminFetch("/api/admin/history/clear", {
+    method: "POST",
     body: JSON.stringify(payload),
   });
 }

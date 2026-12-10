@@ -11,13 +11,13 @@ import { GoogleGenAI, Type } from "@google/genai";
 import type {
   AdminAuditLogRecord,
   AdminPaymentProofRecord,
-} from "./types/admin";
-import { registerAdminRoutes } from "./server/adminRoutes";
+} from "./types/admin.ts";
+import { registerAdminRoutes } from "./server/adminRoutes.ts";
 import {
   OWNER_EMAIL,
   isAuthorizedAdminOrOwner,
   isAuthorizedAdminPhone,
-} from "./config";
+} from "./config.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2805,28 +2805,45 @@ Guidelines:
           updated_at: p.updated_at,
         };
 
-        const transactions = (txRes.data || []).map((tx) => {
-          const meta = (tx.metadata || {}) as Record<string, unknown>;
-          return {
-            id: String(tx.id),
-            type: tx.type,
-            amount: Number(tx.amount) || 0,
-            status: tx.status || "completed",
-            payment_provider:
-              tx.payment_provider ||
-              (meta.provider as string) ||
-              (meta.method as string) ||
-              (meta.bank as string) ||
-              null,
-            external_ref: tx.external_ref || (meta.refId as string) || null,
-            reconciled_by: tx.reconciled_by || null,
-            reconciled_at: tx.reconciled_at || null,
-            reconciliation_note: tx.reconciliation_note || null,
-            recipient_username: (meta.recipientUsername as string) || undefined,
-            metadata: meta,
-            created_at: tx.created_at,
-          };
-        });
+        const isPlayerFacingTx = (tx: Record<string, unknown>): boolean => {
+          const meta = ((tx.metadata || {}) as Record<string, unknown>);
+          if (meta.adminAdjusted || meta.internalOnly) return false;
+          const prov = String(tx.payment_provider || meta.provider || meta.method || meta.bank || "").toLowerCase();
+          if (prov.includes("admin")) return false;
+          const tType = String(tx.type || "").toLowerCase();
+          if (tType === "admin_adjustment" || tType.includes("admin")) return false;
+          const reason = String(meta.reason || tx.reconciliation_note || "").toLowerCase();
+          if (reason.includes("admin adjustment") || reason.includes("admin manual") || reason.includes("admin bonus")) {
+            return false;
+          }
+          const allowed = new Set(["deposit", "withdraw", "withdrawal", "transfer", "bonus", "referral_bonus", "game_reward"]);
+          return allowed.has(tType);
+        };
+
+        const transactions = (txRes.data || [])
+          .filter(isPlayerFacingTx)
+          .map((tx) => {
+            const meta = (tx.metadata || {}) as Record<string, unknown>;
+            return {
+              id: String(tx.id),
+              type: tx.type,
+              amount: Number(tx.amount) || 0,
+              status: tx.status || "completed",
+              payment_provider:
+                tx.payment_provider ||
+                (meta.provider as string) ||
+                (meta.method as string) ||
+                (meta.bank as string) ||
+                null,
+              external_ref: tx.external_ref || (meta.refId as string) || null,
+              reconciled_by: null,
+              reconciled_at: null,
+              reconciliation_note: null,
+              recipient_username: (meta.recipientUsername as string) || undefined,
+              metadata: meta,
+              created_at: tx.created_at,
+            };
+          });
 
         const paymentProofs = (proofsRes.data || []).map((proof) => ({
           id: String(proof.id),
@@ -2859,8 +2876,24 @@ Guidelines:
       const { password: _pw, ...safeLocalProfile } = localProf;
       void _pw;
 
+      const isLocalPlayerFacingTx = (tx: Record<string, unknown>): boolean => {
+        if (Number(tx.user_id) !== localProf.telegram_id) return false;
+        const meta = ((tx.metadata || {}) as Record<string, unknown>);
+        if (meta.adminAdjusted || meta.internalOnly) return false;
+        const prov = String(tx.payment_provider || meta.provider || meta.method || meta.bank || "").toLowerCase();
+        if (prov.includes("admin")) return false;
+        const tType = String(tx.type || "").toLowerCase();
+        if (tType === "admin_adjustment" || tType.includes("admin")) return false;
+        const reason = String(meta.reason || tx.reconciliation_note || "").toLowerCase();
+        if (reason.includes("admin adjustment") || reason.includes("admin manual") || reason.includes("admin bonus")) {
+          return false;
+        }
+        const allowed = new Set(["deposit", "withdraw", "withdrawal", "transfer", "bonus", "referral_bonus", "game_reward"]);
+        return allowed.has(tType);
+      };
+
       const transactions = localTransactions
-        .filter((tx) => Number(tx.user_id) === localProf.telegram_id)
+        .filter(isLocalPlayerFacingTx)
         .slice(0, 50)
         .map((tx) => {
           const meta = (tx.metadata || {}) as Record<string, unknown>;
@@ -2876,9 +2909,9 @@ Guidelines:
               (meta.bank as string) ||
               null,
             external_ref: (tx.external_ref as string) || (meta.refId as string) || null,
-            reconciled_by: (tx.reconciled_by as string) || null,
-            reconciled_at: (tx.reconciled_at as string) || null,
-            reconciliation_note: (tx.reconciliation_note as string) || null,
+            reconciled_by: null,
+            reconciled_at: null,
+            reconciliation_note: null,
             recipient_username:
               (tx.recipient_username as string) ||
               (meta.recipientUsername as string) ||

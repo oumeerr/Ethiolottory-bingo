@@ -9,11 +9,14 @@ import {
   XCircle,
   FileCheck2,
   X,
+  Trash2,
+  Eraser,
 } from "lucide-react";
 import {
   fetchAdminTransactions,
   reconcileAdminTransaction,
   reviewAdminPaymentProof,
+  clearAdminHistory,
 } from "../../services/adminApi";
 import type {
   AdminPaymentProofRecord,
@@ -36,6 +39,22 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+
+  // Multi-selection state
+  const [selectedTxIds, setSelectedTxIds] = useState<Set<string>>(new Set());
+  const [batchDeleting, setBatchDeleting] = useState(false);
+
+  // Clear History Modal State
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [clearScope, setClearScope] = useState<"all" | "user">("all");
+  const [clearUserId, setClearUserId] = useState("");
+  const [clearDeposit, setClearDeposit] = useState(true);
+  const [clearWithdrawal, setClearWithdrawal] = useState(true);
+  const [clearTransfer, setClearTransfer] = useState(true);
+  const [clearGameHistory, setClearGameHistory] = useState(true);
+  const [clearPaymentProofs, setClearPaymentProofs] = useState(true);
+  const [clearBonus, setClearBonus] = useState(false);
+  const [clearSubmitting, setClearSubmitting] = useState(false);
 
   const [reconcileTx, setReconcileTx] = useState<AdminTransactionRecord | null>(null);
   const [reconcileStatus, setReconcileStatus] = useState<"completed" | "failed" | "pending">(
@@ -155,6 +174,68 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
       setError(err instanceof Error ? err.message : "Failed to review payment proof.");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleBatchDeleteSelected = async () => {
+    if (selectedTxIds.size === 0 || !canReconcile) return;
+    setBatchDeleting(true);
+    setError(null);
+    setActionBanner(null);
+    try {
+      const count = selectedTxIds.size;
+      const res = await clearAdminHistory({
+        transactionIds: Array.from(selectedTxIds),
+      });
+      setSelectedTxIds(new Set());
+      setActionBanner(
+        `Successfully deleted ${res.clearedTxCount ?? count} selected transaction(s).`,
+      );
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete selected transactions.");
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
+  const handleClearHistorySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canReconcile) return;
+    setClearSubmitting(true);
+    setError(null);
+    setActionBanner(null);
+
+    const types: string[] = [];
+    if (clearDeposit) types.push("deposit");
+    if (clearWithdrawal) types.push("withdrawal", "withdraw");
+    if (clearTransfer) types.push("transfer");
+    if (clearBonus) types.push("bonus", "referral_bonus", "game_reward");
+
+    const targetUserId =
+      clearScope === "user" && clearUserId.trim() ? Number(clearUserId.trim()) : undefined;
+
+    try {
+      const res = await clearAdminHistory({
+        userId: targetUserId,
+        types: types.length > 0 ? types : undefined,
+        clearAllTransactions:
+          clearDeposit && clearWithdrawal && clearTransfer && clearBonus,
+        clearGameHistory,
+        clearPaymentProofs,
+      });
+
+      setClearModalOpen(false);
+      setSelectedTxIds(new Set());
+      const scopeLabel = targetUserId ? `for player ID ${targetUserId}` : "for all players";
+      setActionBanner(
+        `History cleared ${scopeLabel}: ${res.clearedTxCount || 0} transactions, ${res.clearedGameCount || 0} game rounds, ${res.clearedProofCount || 0} payment proofs.`,
+      );
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear history.");
+    } finally {
+      setClearSubmitting(false);
     }
   };
 
@@ -304,20 +385,84 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
 
       {/* Transactions Table */}
       <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100 transition-colors">
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-            Transaction Ledger
-          </h3>
-          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {txPage?.total ?? 0} total entries
-          </span>
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-3">
+          <div className="flex items-center gap-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Transaction Ledger
+            </h3>
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {txPage?.total ?? 0} total entries
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {selectedTxIds.size > 0 && (
+              <div className="flex items-center gap-2 bg-rose-500/10 border border-rose-500/30 px-3 py-1.5 rounded-xl">
+                <span className="text-xs font-bold text-rose-600 dark:text-rose-400 font-mono">
+                  {selectedTxIds.size} selected
+                </span>
+                <button
+                  type="button"
+                  disabled={batchDeleting}
+                  onClick={handleBatchDeleteSelected}
+                  className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTxIds(new Set())}
+                  className="text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+
+            {canReconcile && (
+              <button
+                type="button"
+                onClick={() => setClearModalOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="Clear deposit, transfer, withdrawal and game history"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>Clear History</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1526] text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                <th className="py-3.5 px-5">Transaction / Ref</th>
+                <th className="py-3.5 px-3 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    checked={
+                      Boolean(
+                        txPage &&
+                          txPage.items.length > 0 &&
+                          txPage.items.every((t) => selectedTxIds.has(t.id)),
+                      )
+                    }
+                    onChange={(e) => {
+                      if (!txPage) return;
+                      const next = new Set(selectedTxIds);
+                      if (e.target.checked) {
+                        txPage.items.forEach((t) => next.add(t.id));
+                      } else {
+                        txPage.items.forEach((t) => next.delete(t.id));
+                      }
+                      setSelectedTxIds(next);
+                    }}
+                    className="rounded border-slate-300 dark:border-slate-700 cursor-pointer"
+                    title="Select all on this page"
+                  />
+                </th>
+                <th className="py-3.5 px-4">Transaction / Ref</th>
                 <th className="py-3.5 px-4">Player</th>
                 <th className="py-3.5 px-4">Type & Provider</th>
                 <th className="py-3.5 px-4 text-right">Amount</th>
@@ -329,13 +474,13 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
               {loading && !txPage ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-400 dark:text-slate-500 text-xs">
+                  <td colSpan={8} className="py-12 text-center text-slate-400 dark:text-slate-500 text-xs">
                     Loading transactions...
                   </td>
                 </tr>
               ) : !txPage || txPage.items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-500 dark:text-slate-400 text-xs">
+                  <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-slate-400 text-xs">
                     No transactions match the selected filters.
                   </td>
                 </tr>
@@ -347,12 +492,28 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                       : tx.status === "pending"
                         ? "warning"
                         : "danger";
+                  const isSelected = selectedTxIds.has(tx.id);
                   return (
                     <tr
                       key={tx.id}
-                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors"
+                      className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors ${
+                        isSelected ? "bg-rose-50/40 dark:bg-rose-950/20" : ""
+                      }`}
                     >
-                      <td className="py-3.5 px-5">
+                      <td className="py-3.5 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => {
+                            const next = new Set(selectedTxIds);
+                            if (next.has(tx.id)) next.delete(tx.id);
+                            else next.add(tx.id);
+                            setSelectedTxIds(next);
+                          }}
+                          className="rounded border-slate-300 dark:border-slate-700 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-3.5 px-4">
                         <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
                           {tx.id}
                         </div>
@@ -805,6 +966,265 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                     : reviewProof.decision === "approved"
                       ? "Confirm & Credit"
                       : "Reject Proof"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Clear & Select History Modal */}
+      {clearModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => !clearSubmitting && setClearModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-white dark:bg-[#0F1D32] text-slate-900 dark:text-slate-100 rounded-3xl border border-rose-300 dark:border-rose-900 shadow-2xl p-6 space-y-5 my-8"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-500">
+                  <Eraser className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    Clear & Select History
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Clear deposit, transfer, withdrawal, and game records without leaving any trace
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={clearSubmitting}
+                onClick={() => setClearModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:text-white dark:hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleClearHistorySubmit} className="space-y-4">
+              {/* Scope Selection */}
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-2">
+                  Scope
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClearScope("all");
+                      setClearUserId("");
+                    }}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold text-left transition-colors cursor-pointer ${
+                      clearScope === "all"
+                        ? "border-rose-500 bg-rose-500/10 text-rose-700 dark:text-rose-300 ring-2 ring-rose-500/30"
+                        : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] text-slate-700 dark:text-slate-300"
+                    }`}
+                  >
+                    <div>All Players (Global)</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Clears across entire platform
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setClearScope("user")}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold text-left transition-colors cursor-pointer ${
+                      clearScope === "user"
+                        ? "border-rose-500 bg-rose-500/10 text-rose-700 dark:text-rose-300 ring-2 ring-rose-500/30"
+                        : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] text-slate-700 dark:text-slate-300"
+                    }`}
+                  >
+                    <div>Specific Player</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Filter by player ID
+                    </div>
+                  </button>
+                </div>
+
+                {clearScope === "user" && (
+                  <div className="mt-2.5">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      Target Player ID (5-digit or Telegram ID)
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      value={clearUserId}
+                      onChange={(e) => setClearUserId(e.target.value)}
+                      placeholder="e.g. 5282"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1628] text-xs font-mono font-bold text-slate-900 dark:text-white"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* What to Clear Checkboxes */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                    Select History to Clear
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearDeposit(true);
+                        setClearWithdrawal(true);
+                        setClearTransfer(true);
+                        setClearGameHistory(true);
+                        setClearPaymentProofs(true);
+                        setClearBonus(true);
+                      }}
+                      className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      Select All
+                    </button>
+                    <span className="text-slate-400">•</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearDeposit(true);
+                        setClearWithdrawal(true);
+                        setClearTransfer(true);
+                        setClearGameHistory(false);
+                        setClearPaymentProofs(false);
+                        setClearBonus(false);
+                      }}
+                      className="text-[11px] text-slate-500 font-semibold hover:underline cursor-pointer"
+                    >
+                      Wallet Only
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearDeposit}
+                      onChange={(e) => setClearDeposit(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Deposit History</div>
+                      <div className="text-[10px] text-slate-500">Telebirr & CBE deposits</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearWithdrawal}
+                      onChange={(e) => setClearWithdrawal(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Withdrawal History</div>
+                      <div className="text-[10px] text-slate-500">Payout requests & logs</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearTransfer}
+                      onChange={(e) => setClearTransfer(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Transfer History</div>
+                      <div className="text-[10px] text-slate-500">Peer-to-peer transfers</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearGameHistory}
+                      onChange={(e) => setClearGameHistory(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Game History</div>
+                      <div className="text-[10px] text-slate-500">Bingo rounds & wins</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearPaymentProofs}
+                      onChange={(e) => setClearPaymentProofs(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Payment Proofs</div>
+                      <div className="text-[10px] text-slate-500">Uploaded receipt slips</div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0A1628] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearBonus}
+                      onChange={(e) => setClearBonus(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-white">Bonus & Rewards</div>
+                      <div className="text-[10px] text-slate-500">Referral reward records</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* Silent Cleared Notice */}
+              <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-[#0A1628] border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                <strong>No Player Notification:</strong> As requested, players will <strong>not</strong> see any message or trace of cleared history. Their wallet and game history tabs will simply show a clean, empty state.
+              </div>
+
+              {/* Actions */}
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={clearSubmitting}
+                  onClick={() => setClearModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    clearSubmitting ||
+                    (!clearDeposit &&
+                      !clearWithdrawal &&
+                      !clearTransfer &&
+                      !clearGameHistory &&
+                      !clearPaymentProofs &&
+                      !clearBonus)
+                  }
+                  className="px-5 py-2.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold flex items-center gap-2 disabled:opacity-50 cursor-pointer shadow-sm"
+                >
+                  {clearSubmitting ? (
+                    <>
+                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>Clearing...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Permanently Clear Selected History</span>
+                    </>
+                  )}
                 </button>
               </div>
             </form>

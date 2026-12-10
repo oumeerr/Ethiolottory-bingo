@@ -41,28 +41,38 @@ const HistoryView: React.FC<HistoryViewProps> = ({ user, lang }) => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch(`/api/history/${user.telegram_id}`)
-      .then((res) => safeReadJson<{ games?: GameHistory[] }>(res))
-      .then((data) => {
-        const formattedHistory = (data.games || []).map((g: GameHistory) => ({
-          id: `#HB-${g.id.substring(0, 4).toUpperCase()}`,
-          date: new Date(g.created_at).toLocaleString(),
-          players: g.player_count,
-          stake: "N/A",
-          win: g.prize_amount,
-          status: "won" as const,
-          cardId: g.card_id,
-          mode: g.mode,
-          calledNumbers: g.called_numbers || [],
-          winNumbers: g.win_numbers || [],
-        }));
-        setHistory(formattedHistory);
-        setLoading(false);
-      })
-      .catch((err) => {
-        console.error(err);
-        setLoading(false);
-      });
+    let active = true;
+    const loadHistory = () => {
+      fetch(`/api/history/${user.telegram_id}`)
+        .then((res) => safeReadJson<{ games?: GameHistory[] }>(res))
+        .then((data) => {
+          if (!active) return;
+          const formattedHistory = (data.games || []).map((g: GameHistory) => ({
+            id: `#HB-${g.id.substring(0, 4).toUpperCase()}`,
+            date: new Date(g.created_at).toLocaleString(),
+            players: g.player_count,
+            stake: "N/A",
+            win: g.prize_amount,
+            status: "won" as const,
+            cardId: g.card_id,
+            mode: g.mode,
+            calledNumbers: g.called_numbers || [],
+            winNumbers: g.win_numbers || [],
+          }));
+          setHistory(formattedHistory);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (active) setLoading(false);
+        });
+    };
+
+    loadHistory();
+    const timer = window.setInterval(loadHistory, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [user.telegram_id]);
 
   if (loading) {

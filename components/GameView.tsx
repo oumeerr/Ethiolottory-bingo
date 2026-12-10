@@ -421,8 +421,8 @@ const GameView: React.FC<GameViewProps> = ({
             setWinnings(syncedWinnings);
             setGameState("finished");
           }
-        } catch (err) {
-          console.error("Failed to sync round ball feed:", err);
+        } catch {
+          // Silent retry on next poll tick
         }
       };
 

@@ -95,8 +95,8 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
               }
             }
           }
-        } catch (err) {
-          console.error("Failed to fetch local stakes", err);
+        } catch {
+          // Silent retry on next poll tick
         }
       }
     };

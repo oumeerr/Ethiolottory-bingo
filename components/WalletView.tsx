@@ -173,23 +173,72 @@ const WalletView: React.FC<WalletViewProps> = ({
     setAccountHolder(user.username || "");
   }, [activeTab, user.phone, user.mobile, user.username]);
 
-  // Authoritative server transactions take priority; optimistic entries only fill gap until synced
+  // Authoritative server transactions take priority; strictly filter out admin adjustments & internal entries
+  // The player history only ever shows genuine player deposits, withdrawals, transfers, and invite/referral bonuses
+  const isPlayerFacingTransaction = React.useCallback((tx: Transaction): boolean => {
+    if (!tx) return false;
+    const meta = (tx.metadata || {}) as Record<string, unknown>;
+
+    // Hide if flagged as admin adjustment or internal only
+    if (meta.adminAdjusted || meta.internalOnly) return false;
+
+    // Hide if provider includes Admin
+    const provider = String(
+      tx.payment_provider || meta.provider || meta.method || meta.bank || "",
+    ).toLowerCase();
+    if (provider.includes("admin")) return false;
+
+    // Hide if type is admin_adjustment
+    const txType = String(tx.type || "").toLowerCase();
+    if (txType === "admin_adjustment" || txType.includes("admin")) return false;
+
+    // Hide if reason mentions admin manual adjustment
+    const reason = String(meta.reason || tx.reconciliation_note || "").toLowerCase();
+    if (
+      reason.includes("admin adjustment") ||
+      reason.includes("admin manual") ||
+      reason.includes("admin bonus")
+    ) {
+      return false;
+    }
+
+    // Only permit genuine player transaction categories
+    const allowed = new Set([
+      "deposit",
+      "withdraw",
+      "withdrawal",
+      "transfer",
+      "bonus",
+      "referral_bonus",
+      "game_reward",
+    ]);
+    return allowed.has(txType);
+  }, []);
+
+  useEffect(() => {
+    setLocalOptimisticTxs([]);
+  }, [syncedTransactions]);
+
   const mergedTransactions: Transaction[] = React.useMemo(() => {
-    if (syncedTransactions.length === 0) return localOptimisticTxs;
-    const serverIds = new Set(syncedTransactions.map((tx) => tx.id));
-    const serverRefs = new Set(
-      syncedTransactions
-        .map((tx) => (tx.external_ref || tx.metadata?.refId || "").trim().toLowerCase())
-        .filter(Boolean),
-    );
-    const remainingOptimistic = localOptimisticTxs.filter((opt) => {
-      if (serverIds.has(opt.id)) return false;
-      const optRef = (opt.external_ref || opt.metadata?.refId || "").trim().toLowerCase();
-      if (optRef && serverRefs.has(optRef)) return false;
-      return true;
-    });
-    return [...remainingOptimistic, ...syncedTransactions];
-  }, [syncedTransactions, localOptimisticTxs]);
+    const rawList = (() => {
+      if (syncedTransactions.length === 0) return localOptimisticTxs;
+      const serverIds = new Set(syncedTransactions.map((tx) => tx.id));
+      const serverRefs = new Set(
+        syncedTransactions
+          .map((tx) => (tx.external_ref || tx.metadata?.refId || "").trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const remainingOptimistic = localOptimisticTxs.filter((opt) => {
+        if (serverIds.has(opt.id)) return false;
+        const optRef = (opt.external_ref || opt.metadata?.refId || "").trim().toLowerCase();
+        if (optRef && serverRefs.has(optRef)) return false;
+        return true;
+      });
+      return [...remainingOptimistic, ...syncedTransactions];
+    })();
+
+    return rawList.filter(isPlayerFacingTransaction);
+  }, [syncedTransactions, localOptimisticTxs, isPlayerFacingTransaction]);
 
   const depositHistory = React.useMemo(
     () => mergedTransactions.filter((tx) => tx.type === "deposit"),
@@ -594,11 +643,6 @@ const WalletView: React.FC<WalletViewProps> = ({
                       {refLabel && (
                         <div className="text-[9px] text-hb-muted/70 mt-0.5 font-mono truncate">
                           Ref: {refLabel}
-                        </div>
-                      )}
-                      {tx.reconciliation_note && (
-                        <div className="text-[10px] text-hb-gold/90 mt-1 font-semibold">
-                          {t("adminNotePrefix")}: {tx.reconciliation_note}
                         </div>
                       )}
                       {tx.type === "transfer" && tx.metadata?.recipientPhone && (

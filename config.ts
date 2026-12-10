@@ -63,6 +63,7 @@ export const APP_CONFIG = {
   },
   AFFILIATE: {
     REFERRAL_COMMISSION_PERCENT: 0.05, // 5% commission
+    INVITE_BASE_URL: "https://ethiolottory-bingo-829991465529.europe-west2.run.app",
   },
   BONUS: {
     NEW_USER_ETB: 25,
