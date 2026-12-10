@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from "react";
 import { Language, User, Transaction } from "../types";
-import { APP_CONFIG } from "../config";
+import {
+  APP_CONFIG,
+  getWithdrawalWindowInfo,
+  type WithdrawalWindowInfo,
+} from "../config";
 import { getUserReferralId, buildInviteLink } from "../lib/utils";
 import { safeReadJson } from "../lib/safeJson";
 import { createTranslator } from "../services/i18n";
@@ -10,6 +14,7 @@ interface WalletViewProps {
   setUser: React.Dispatch<React.SetStateAction<User>>;
   lang: Language;
   syncedTransactions?: Transaction[];
+  syncedWithdrawalWindow?: WithdrawalWindowInfo | null;
   onSyncNow?: () => Promise<void> | void;
 }
 
@@ -124,6 +129,7 @@ const WalletView: React.FC<WalletViewProps> = ({
   setUser,
   lang,
   syncedTransactions = [],
+  syncedWithdrawalWindow = null,
   onSyncNow,
 }) => {
   const t = createTranslator(lang);
@@ -154,6 +160,8 @@ const WalletView: React.FC<WalletViewProps> = ({
   } | null>(null);
 
   const [localOptimisticTxs, setLocalOptimisticTxs] = useState<Transaction[]>([]);
+  const [windowNow, setWindowNow] = useState<Date>(() => new Date());
+  const [fetchedWindow, setFetchedWindow] = useState<WithdrawalWindowInfo | null>(null);
 
   const showWalletNotice = (type: "success" | "error", text: string) => {
     setWalletNotice({ type, text });
@@ -162,6 +170,34 @@ const WalletView: React.FC<WalletViewProps> = ({
   useEffect(() => {
     void onSyncNow?.();
   }, [onSyncNow]);
+
+  useEffect(() => {
+    let active = true;
+    const loadWindowStatus = async () => {
+      try {
+        const res = await fetch("/api/wallet/withdrawal-window");
+        if (!res.ok) return;
+        const data = await safeReadJson<{ withdrawalWindow?: WithdrawalWindowInfo }>(res);
+        if (active && data.withdrawalWindow) {
+          setFetchedWindow(data.withdrawalWindow);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void loadWindowStatus();
+    const tickTimer = window.setInterval(() => {
+      setWindowNow(new Date());
+    }, 10000);
+    const syncTimer = window.setInterval(() => {
+      void loadWindowStatus();
+    }, 20000);
+    return () => {
+      active = false;
+      clearInterval(tickTimer);
+      clearInterval(syncTimer);
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     setAmount("");
@@ -325,14 +361,10 @@ const WalletView: React.FC<WalletViewProps> = ({
     showWalletNotice("success", `${num} — ${t("copied")}`);
   };
 
-  const isWithdrawActive = () => {
-    const now = new Date();
-    const hour = now.getHours();
-    return (
-      hour >= APP_CONFIG.WALLET.WITHDRAWAL_START_HOUR &&
-      hour < APP_CONFIG.WALLET.WITHDRAWAL_END_HOUR
-    );
-  };
+  const activeScheduleSource = syncedWithdrawalWindow || fetchedWindow;
+  const withdrawalWindow = getWithdrawalWindowInfo(windowNow, activeScheduleSource);
+
+  const isWithdrawActive = () => withdrawalWindow.isOpen;
 
   const handleTransaction = async (
     type: "deposit" | "withdraw" | "transfer",
@@ -347,6 +379,17 @@ const WalletView: React.FC<WalletViewProps> = ({
     }
 
     if (type === "withdraw") {
+      if (!isWithdrawActive()) {
+        return showWalletNotice(
+          "error",
+          withdrawalWindow.mode === "closed"
+            ? t("withdrawClosedAlways")
+            : t("withdrawWindowClosed", {
+                closedStart: withdrawalWindow.closedStartLabel,
+                closedEnd: withdrawalWindow.closedEndLabel,
+              }),
+        );
+      }
       if (val < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB)
         return showWalletNotice("error", t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB }));
       if (!accountNumber || !accountHolder)
@@ -911,25 +954,64 @@ const WalletView: React.FC<WalletViewProps> = ({
                 })}
               </h3>
               <p className="text-[12px] text-hb-muted font-medium">
-                {t("windowHours", {
-                  start: APP_CONFIG.WALLET.WITHDRAWAL_START_HOUR,
-                  end: APP_CONFIG.WALLET.WITHDRAWAL_END_HOUR - 12,
-                })}
+                {withdrawalWindow.mode === "closed"
+                  ? t("withdrawClosedAlways")
+                  : t("windowHours", {
+                      start: withdrawalWindow.startLabel,
+                      end: withdrawalWindow.endLabel,
+                    })}
               </p>
             </div>
+
+            {!isWithdrawActive() && (
+              <div className="p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-center space-y-1">
+                <div className="text-[11px] font-black uppercase tracking-wider text-red-400 flex items-center justify-center gap-1.5">
+                  <i className="fas fa-lock"></i>
+                  <span>{t("withdrawClosedButton")}</span>
+                </div>
+                <p className="text-[11px] text-red-300 font-semibold leading-snug">
+                  {withdrawalWindow.mode === "closed"
+                    ? t("withdrawClosedAlways")
+                    : t("withdrawWindowClosed", {
+                        closedStart: withdrawalWindow.closedStartLabel,
+                        closedEnd: withdrawalWindow.closedEndLabel,
+                      })}
+                </p>
+                <p className="text-[10px] text-red-400/80 font-mono">
+                  {withdrawalWindow.currentTimeLabel}
+                </p>
+              </div>
+            )}
 
             <div className="space-y-4">
               <div className="space-y-1.5">
                 <label className="text-[12px] font-bold text-hb-muted ml-1 uppercase tracking-tighter italic">
                   {t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB })}
                 </label>
-                <input
-                  type="number"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  placeholder="0.00 ETB"
-                  className="w-full input-human shadow-sm"
-                />
+                {!isWithdrawActive() ? (
+                  <div
+                    aria-disabled="true"
+                    className="w-full min-h-[54px] px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-[12px] font-bold flex items-center justify-between gap-2 cursor-not-allowed select-none"
+                  >
+                    <span className="leading-snug">
+                      {withdrawalWindow.mode === "closed"
+                        ? t("withdrawBoxClosedAlways")
+                        : t("withdrawBoxClosedSchedule", {
+                            closedStart: withdrawalWindow.closedStartLabel,
+                            closedEnd: withdrawalWindow.closedEndLabel,
+                          })}
+                    </span>
+                    <i className="fas fa-lock text-red-400 text-xs shrink-0"></i>
+                  </div>
+                ) : (
+                  <input
+                    type="number"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    placeholder="0.00 ETB"
+                    className="w-full input-human shadow-sm"
+                  />
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -973,22 +1055,30 @@ const WalletView: React.FC<WalletViewProps> = ({
               <button
                 onClick={() => handleTransaction("withdraw")}
                 disabled={!isWithdrawActive() || loading}
-                className="w-full h-[54px] bg-hb-gold text-hb-blueblack font-bold rounded-xl text-[14px] uppercase shadow-lg active:scale-[0.98] disabled:opacity-40 transition-all mt-4 flex items-center justify-center gap-2"
+                className={`w-full h-[54px] font-bold rounded-xl text-[14px] uppercase shadow-lg active:scale-[0.98] transition-all mt-4 flex items-center justify-center gap-2 ${
+                  !isWithdrawActive()
+                    ? "bg-red-500/15 text-red-400 border border-red-500/30 cursor-not-allowed"
+                    : "bg-hb-gold text-hb-blueblack disabled:opacity-40"
+                }`}
               >
                 {loading ? (
                   <i className="fas fa-spinner fa-spin"></i>
+                ) : !isWithdrawActive() ? (
+                  <i className="fas fa-lock"></i>
                 ) : (
                   <i className="fas fa-arrow-down-to-bracket"></i>
                 )}
                 {loading
                   ? t("processing")
-                  : !user.has_deposited ||
-                      (user.games_won_after_deposit || 0) <
-                        APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT
-                    ? t("lockedDepositAndWin2")
-                    : t("withdrawToMethod", {
-                        method: withdrawMethod === "cbe" ? "CBE Birr" : "Telebirr",
-                      })}
+                  : !isWithdrawActive()
+                    ? t("withdrawClosedButton")
+                    : !user.has_deposited ||
+                        (user.games_won_after_deposit || 0) <
+                          APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT
+                      ? t("lockedDepositAndWin2")
+                      : t("withdrawToMethod", {
+                          method: withdrawMethod === "cbe" ? "CBE Birr" : "Telebirr",
+                        })}
               </button>
 
               <div className="mt-4 p-4 bg-[#121212] rounded-2xl border border-hb-border/50 space-y-2.5">
@@ -1050,10 +1140,12 @@ const WalletView: React.FC<WalletViewProps> = ({
               {!isWithdrawActive() && (
                 <div className="mt-4 p-3 bg-red-500/10 border border-red-500/20 rounded-xl">
                   <p className="text-[10px] text-red-500 font-bold text-center italic leading-tight">
-                    {t("withdrawWindowClosed", {
-                      start: APP_CONFIG.WALLET.WITHDRAWAL_START_HOUR,
-                      end: APP_CONFIG.WALLET.WITHDRAWAL_END_HOUR - 12,
-                    })}
+                    {withdrawalWindow.mode === "closed"
+                      ? t("withdrawClosedAlways")
+                      : t("withdrawWindowClosed", {
+                          closedStart: withdrawalWindow.closedStartLabel,
+                          closedEnd: withdrawalWindow.closedEndLabel,
+                        })}
                   </p>
                 </div>
               )}

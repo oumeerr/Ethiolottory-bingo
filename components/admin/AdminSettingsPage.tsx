@@ -7,11 +7,14 @@ import {
   CheckCircle2,
   XCircle,
   SlidersHorizontal,
+  Clock,
+  Lock,
 } from "lucide-react";
 import {
   createAdminMember,
   fetchAdminSettings,
   updateAdminMember,
+  updateAdminWithdrawalSchedule,
 } from "../../services/adminApi";
 import type { AdminRole, AdminSettingsResponse } from "../../types/admin";
 
@@ -34,12 +37,22 @@ const AdminSettingsPage: React.FC = () => {
   const [newRole, setNewRole] = useState<AdminRole>("support_agent");
   const [saving, setSaving] = useState(false);
 
+  const [schedMode, setSchedMode] = useState<"scheduled" | "closed">("scheduled");
+  const [schedStartTime, setSchedStartTime] = useState("09:00");
+  const [schedEndTime, setSchedEndTime] = useState("21:00");
+  const [savingSchedule, setSavingSchedule] = useState(false);
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const res = await fetchAdminSettings();
       setData(res);
+      if (res.withdrawalSchedule) {
+        setSchedMode(res.withdrawalSchedule.mode);
+        setSchedStartTime(res.withdrawalSchedule.startTime);
+        setSchedEndTime(res.withdrawalSchedule.endTime);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load admin settings.");
     } finally {
@@ -52,6 +65,45 @@ const AdminSettingsPage: React.FC = () => {
   }, [loadSettings]);
 
   const isSuperAdmin = data?.currentAdmin.role === "super_admin";
+  const canManageSchedule = Boolean(
+    data?.currentAdmin.permissions.includes("transactions:reconcile") ||
+      data?.currentAdmin.permissions.includes("settings:write"),
+  );
+
+  const handleSaveSchedule = async (
+    overrideMode?: "scheduled" | "closed",
+    overrideStart?: string,
+    overrideEnd?: string,
+  ) => {
+    if (!canManageSchedule || savingSchedule) return;
+    const nextMode = overrideMode || schedMode;
+    const nextStart = overrideStart || schedStartTime;
+    const nextEnd = overrideEnd || schedEndTime;
+
+    setSavingSchedule(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await updateAdminWithdrawalSchedule({
+        mode: nextMode,
+        startTime: nextStart,
+        endTime: nextEnd,
+      });
+      setSchedMode(res.withdrawalSchedule.mode);
+      setSchedStartTime(res.withdrawalSchedule.startTime);
+      setSchedEndTime(res.withdrawalSchedule.endTime);
+      setBanner(
+        res.withdrawalSchedule.mode === "closed"
+          ? "Withdrawals are now CLOSED always for all players."
+          : `Withdrawal schedule synced (${res.withdrawalSchedule.windowLabel}). Withdrawals automatically open and close depending on this set time.`,
+      );
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save withdrawal schedule.");
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
 
   const handleCreateAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -260,6 +312,142 @@ const AdminSettingsPage: React.FC = () => {
                 ))}
               </div>
             </div>
+          </div>
+
+          {/* Withdrawal Window Control (Auto Open/Close by Set Time or Close Always) */}
+          <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-slate-900 dark:text-slate-100 transition-colors">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-slate-600 dark:text-yellow-400" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Withdrawal Window & Auto-Close Schedule
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Withdrawals automatically open and close depending on this set time (EAT) or stay closed always.
+                  </p>
+                </div>
+              </div>
+              {data.withdrawalSchedule && (
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold uppercase ${
+                      data.withdrawalSchedule.isOpen
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                        : "bg-red-500/15 text-red-700 dark:text-red-400"
+                    }`}
+                  >
+                    {data.withdrawalSchedule.isOpen ? "Currently OPEN" : "Currently CLOSED"}
+                  </span>
+                  <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {data.withdrawalSchedule.currentTimeLabel}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">
+                  Control Mode
+                </label>
+                <select
+                  value={schedMode}
+                  disabled={!canManageSchedule || savingSchedule}
+                  onChange={(e) => setSchedMode(e.target.value as "scheduled" | "closed")}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs bg-white dark:bg-[#0A1628] text-slate-900 dark:text-white"
+                >
+                  <option value="scheduled">Depend on Set Time (Auto)</option>
+                  <option value="closed">Close Withdrawal Always</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">
+                  Open Time (EAT)
+                </label>
+                <input
+                  type="time"
+                  value={schedStartTime}
+                  disabled={!canManageSchedule || savingSchedule || schedMode === "closed"}
+                  onChange={(e) => setSchedStartTime(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-mono bg-white dark:bg-[#0A1628] text-slate-900 dark:text-white disabled:opacity-50"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">
+                  Close Time (EAT)
+                </label>
+                <input
+                  type="time"
+                  value={schedEndTime}
+                  disabled={!canManageSchedule || savingSchedule || schedMode === "closed"}
+                  onChange={(e) => setSchedEndTime(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-mono bg-white dark:bg-[#0A1628] text-slate-900 dark:text-white disabled:opacity-50"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!canManageSchedule || savingSchedule}
+                  onClick={() => void handleSaveSchedule()}
+                  className="px-4 py-2 rounded-xl bg-[#FACC15] hover:bg-yellow-400 text-[#0A1628] text-xs font-bold whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                >
+                  {savingSchedule ? "Saving..." : "Save Schedule"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!canManageSchedule || savingSchedule}
+                  onClick={() =>
+                    void handleSaveSchedule(
+                      schedMode === "closed" ? "scheduled" : "closed",
+                    )
+                  }
+                  className={`px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                    schedMode === "closed"
+                      ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                      : "bg-red-600 hover:bg-red-500 text-white"
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  {schedMode === "closed" ? "Re-open Schedule" : "Close Always"}
+                </button>
+              </div>
+            </div>
+
+            {canManageSchedule && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400 font-semibold">Presets:</span>
+                <button
+                  type="button"
+                  disabled={savingSchedule}
+                  onClick={() => {
+                    setSchedMode("scheduled");
+                    setSchedStartTime("09:00");
+                    setSchedEndTime("21:00");
+                    void handleSaveSchedule("scheduled", "09:00", "21:00");
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0A1628] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold hover:border-yellow-400"
+                >
+                  Open 9:00 AM – 9:00 PM (Close 9 PM – 9 AM)
+                </button>
+                <button
+                  type="button"
+                  disabled={savingSchedule}
+                  onClick={() => {
+                    setSchedMode("scheduled");
+                    setSchedStartTime("08:00");
+                    setSchedEndTime("15:00");
+                    void handleSaveSchedule("scheduled", "08:00", "15:00");
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0A1628] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold hover:border-yellow-400"
+                >
+                  Open 8:00 AM – 3:00 PM
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Platform Rules Summary */}

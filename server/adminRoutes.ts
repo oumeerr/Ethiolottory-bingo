@@ -1,4 +1,7 @@
 import crypto from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import type { Express, Request, Response, NextFunction } from "express";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
@@ -7,8 +10,10 @@ import {
   APP_CONFIG,
   OWNER_EMAIL,
   getAuthorizedAdminRole,
+  getWithdrawalWindowInfo,
   isAuthorizedAdminOrOwner,
   isAuthorizedAdminPhone,
+  setWithdrawalScheduleConfig,
 } from "../config.ts";
 import type {
   AdminActiveRoundItem,
@@ -1127,6 +1132,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           user_id: uid,
           username: owner?.username || (meta.recipientUsername as string) || `User_${uid}`,
           phone: owner?.phone || "",
+          user_balance: owner?.balance ?? 0,
+          user_bonus_balance: owner?.bonus_balance ?? 0,
           amount: Number(tx.amount) || 0,
           type: tx.type as AdminTransactionRecord["type"],
           status: (tx.status as AdminTransactionRecord["status"]) || "completed",
@@ -1158,6 +1165,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           (meta.recipientUsername as string) ||
           `User_${uid}`,
         phone: owner?.phone || "",
+        user_balance: owner?.balance ?? 0,
+        user_bonus_balance: owner?.bonus_balance ?? 0,
         amount: Number(tx.amount) || 0,
         type: String(tx.type) as AdminTransactionRecord["type"],
         status: (String(tx.status || "completed") as AdminTransactionRecord["status"]),
@@ -1431,6 +1440,13 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
           .slice(0, 10);
 
+        const pendingApprovals = pendingTxs.filter(
+          (t) =>
+            t.type === "deposit" ||
+            t.type === "withdrawal" ||
+            t.type === "withdraw",
+        );
+
         return res.status(200).json({
           dataMode,
           kpis: {
@@ -1453,6 +1469,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           revenueSeries,
           serviceHealth,
           recentActivity,
+          pendingApprovals,
         });
       } catch (err) {
         console.error("Admin overview error:", err);
@@ -1989,6 +2006,19 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           );
         }
 
+        const pendingApprovals = pendingItems.filter(
+          (t) =>
+            t.type === "deposit" ||
+            t.type === "withdrawal" ||
+            t.type === "withdraw",
+        );
+        const pendingDepositsCount = pendingApprovals.filter(
+          (t) => t.type === "deposit",
+        ).length;
+        const pendingWithdrawalsCount = pendingApprovals.filter(
+          (t) => t.type === "withdrawal" || t.type === "withdraw",
+        ).length;
+
         const paged = paginate(filtered, req.query.page, req.query.pageSize);
         return res.status(200).json({
           dataMode,
@@ -1996,10 +2026,13 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             totalVolume,
             pendingCount: pendingItems.length,
             pendingAmount: pendingItems.reduce((sum, t) => sum + t.amount, 0),
+            pendingDepositsCount,
+            pendingWithdrawalsCount,
             confirmedCount,
             failedCount,
           },
           transactions: { dataMode, ...paged },
+          pendingApprovals,
           paymentProofs,
         });
       } catch (err) {
@@ -2025,6 +2058,11 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
       const txId = String(req.params.id);
       const nowIso = new Date().toISOString();
+      let updatedBalance: number | undefined;
+      let balanceDelta = 0;
+      let targetUserId = 0;
+      let targetUsername: string | undefined;
+      let resolvedStatus: "completed" | "failed" | "pending" = parsed.data.status;
 
       try {
         if (ctx.supabase) {
@@ -2167,10 +2205,13 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             }
           }
 
+          targetUserId = Number(txRow.user_id || 0);
+          resolvedStatus = nextStatus;
+
           if (isWithdrawalRededuct) {
             const { data: prof } = await ctx.supabase
               .from("profiles")
-              .select("balance")
+              .select("balance, username")
               .eq("telegram_id", txRow.user_id)
               .maybeSingle();
             if (!prof || Number(prof.balance || 0) < txAmount) {
@@ -2178,13 +2219,17 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                 error: "Player balance is insufficient to re-activate this withdrawal.",
               });
             }
+            const nextBal = Number((Number(prof.balance) - txAmount).toFixed(2));
             await ctx.supabase
               .from("profiles")
               .update({
-                balance: Number((Number(prof.balance) - txAmount).toFixed(2)),
+                balance: nextBal,
                 updated_at: nowIso,
               })
               .eq("telegram_id", txRow.user_id);
+            updatedBalance = nextBal;
+            balanceDelta = -txAmount;
+            targetUsername = prof.username || undefined;
           }
 
           const { error: updErr } = await ctx.supabase
@@ -2201,35 +2246,55 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           if (wasPendingDeposit && parsed.data.creditUserOnConfirm !== false) {
             const { data: prof } = await ctx.supabase
               .from("profiles")
-              .select("balance")
+              .select("balance, username")
               .eq("telegram_id", txRow.user_id)
               .maybeSingle();
             if (prof) {
+              const nextBal = Number((Number(prof.balance || 0) + txAmount).toFixed(2));
               await ctx.supabase
                 .from("profiles")
                 .update({
-                  balance: Number((Number(prof.balance || 0) + txAmount).toFixed(2)),
+                  balance: nextBal,
                   has_deposited: true,
                   updated_at: nowIso,
                 })
                 .eq("telegram_id", txRow.user_id);
+              updatedBalance = nextBal;
+              balanceDelta = txAmount;
+              targetUsername = prof.username || undefined;
             }
           }
 
           if (isWithdrawalRefund) {
             const { data: prof } = await ctx.supabase
               .from("profiles")
-              .select("balance")
+              .select("balance, username")
               .eq("telegram_id", txRow.user_id)
               .maybeSingle();
             if (prof) {
+              const nextBal = Number((Number(prof.balance || 0) + txAmount).toFixed(2));
               await ctx.supabase
                 .from("profiles")
                 .update({
-                  balance: Number((Number(prof.balance || 0) + txAmount).toFixed(2)),
+                  balance: nextBal,
                   updated_at: nowIso,
                 })
                 .eq("telegram_id", txRow.user_id);
+              updatedBalance = nextBal;
+              balanceDelta = txAmount;
+              targetUsername = prof.username || undefined;
+            }
+          }
+
+          if (updatedBalance === undefined && targetUserId > 0) {
+            const { data: prof } = await ctx.supabase
+              .from("profiles")
+              .select("balance, username")
+              .eq("telegram_id", targetUserId)
+              .maybeSingle();
+            if (prof) {
+              updatedBalance = Number(prof.balance || 0);
+              targetUsername = prof.username || undefined;
             }
           }
 
@@ -2327,6 +2392,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             }
           }
 
+          targetUserId = Number(tx.user_id || 0);
+          resolvedStatus = nextStatus;
+
           if (isWithdrawalRededuct) {
             const prof = ctx.localProfiles.find((p) => p.telegram_id === Number(tx.user_id));
             if (!prof || prof.balance < txAmount) {
@@ -2335,6 +2403,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
               });
             }
             prof.balance = Number((prof.balance - txAmount).toFixed(2));
+            updatedBalance = prof.balance;
+            balanceDelta = -txAmount;
+            targetUsername = prof.username;
           }
 
           tx.status = nextStatus;
@@ -2349,6 +2420,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             if (prof) {
               prof.balance = Number((prof.balance + txAmount).toFixed(2));
               prof.has_deposited = true;
+              updatedBalance = prof.balance;
+              balanceDelta = txAmount;
+              targetUsername = prof.username;
             }
           }
 
@@ -2358,6 +2432,17 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             );
             if (prof) {
               prof.balance = Number((prof.balance + txAmount).toFixed(2));
+              updatedBalance = prof.balance;
+              balanceDelta = txAmount;
+              targetUsername = prof.username;
+            }
+          }
+
+          if (updatedBalance === undefined && targetUserId > 0) {
+            const prof = ctx.localProfiles.find((p) => p.telegram_id === targetUserId);
+            if (prof) {
+              updatedBalance = prof.balance;
+              targetUsername = prof.username;
             }
           }
 
@@ -2383,10 +2468,17 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           "transaction.reconciled",
           "transaction",
           txId,
-          parsed.data,
+          { ...parsed.data, userId: targetUserId, updatedBalance, balanceDelta },
         );
 
-        return res.status(200).json({ success: true });
+        return res.status(200).json({
+          success: true,
+          status: resolvedStatus,
+          userId: targetUserId || undefined,
+          username: targetUsername,
+          updatedBalance,
+          balanceDelta,
+        });
       } catch (err) {
         console.error("Admin reconcile transaction error:", err);
         return res.status(500).json({ error: "Failed to reconcile transaction." });
@@ -2607,6 +2699,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
       try {
         let creditedAmount = 0;
+        let updatedBalance: number | undefined;
 
         if (ctx.supabase) {
           const { data: proofRow, error: proofFetchErr } = await ctx.supabase
@@ -2711,15 +2804,17 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                   .eq("telegram_id", proofUserId)
                   .maybeSingle();
                 if (prof) {
+                  const nextBal = Number((Number(prof.balance || 0) + amountToCredit).toFixed(2));
                   await ctx.supabase
                     .from("profiles")
                     .update({
-                      balance: Number((Number(prof.balance || 0) + amountToCredit).toFixed(2)),
+                      balance: nextBal,
                       has_deposited: true,
                       updated_at: nowIso,
                     })
                     .eq("telegram_id", proofUserId);
                   creditedAmount = amountToCredit;
+                  updatedBalance = nextBal;
                 }
               }
             } else if (parsed.data.status === "rejected" && matchingTx && matchingTx.status === "pending") {
@@ -2801,6 +2896,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
                   prof.balance = Number((prof.balance + amountToCredit).toFixed(2));
                   prof.has_deposited = true;
                   creditedAmount = amountToCredit;
+                  updatedBalance = prof.balance;
                 }
               }
             } else if (parsed.data.status === "rejected" && matchingTx && matchingTx.status === "pending") {
@@ -2819,10 +2915,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           `payment_proof.${parsed.data.status}`,
           "payment_proof",
           proofId,
-          { ...parsed.data, creditedAmount },
+          { ...parsed.data, creditedAmount, updatedBalance },
         );
 
-        return res.status(200).json({ success: true, creditedAmount });
+        return res.status(200).json({ success: true, creditedAmount, updatedBalance });
       } catch (err) {
         console.error("Admin review payment proof error:", err);
         return res.status(500).json({ error: "Failed to update payment proof." });
@@ -2980,11 +3076,58 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   );
 
   // 7. SETTINGS & RBAC ADMIN MANAGEMENT
+  const SCHEDULE_FILE = path.join(os.tmpdir(), "ethiolottory-withdrawal-schedule.json");
+
+  const hydrateAdminSchedule = async () => {
+    try {
+      if (ctx.supabase) {
+        const { data } = await ctx.supabase
+          .from("admin_audit_logs")
+          .select("details, created_at, actor_email")
+          .eq("action", "settings.withdrawal_schedule")
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (data?.details && typeof data.details === "object") {
+          const d = data.details as Record<string, unknown>;
+          setWithdrawalScheduleConfig({
+            mode: d.mode === "closed" ? "closed" : "scheduled",
+            startHour: typeof d.startHour === "number" ? d.startHour : undefined,
+            startMinute: typeof d.startMinute === "number" ? d.startMinute : undefined,
+            endHour: typeof d.endHour === "number" ? d.endHour : undefined,
+            endMinute: typeof d.endMinute === "number" ? d.endMinute : undefined,
+            timezone: typeof d.timezone === "string" ? d.timezone : undefined,
+            updatedAt: data.created_at || undefined,
+            updatedBy: data.actor_email || undefined,
+          });
+          return;
+        }
+      } else if (fs.existsSync(SCHEDULE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(SCHEDULE_FILE, "utf8")) as Record<string, unknown>;
+        setWithdrawalScheduleConfig({
+          mode: parsed.mode === "closed" ? "closed" : "scheduled",
+          startHour: typeof parsed.startHour === "number" ? parsed.startHour : undefined,
+          startMinute: typeof parsed.startMinute === "number" ? parsed.startMinute : undefined,
+          endHour: typeof parsed.endHour === "number" ? parsed.endHour : undefined,
+          endMinute: typeof parsed.endMinute === "number" ? parsed.endMinute : undefined,
+          timezone: typeof parsed.timezone === "string" ? parsed.timezone : undefined,
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
+          updatedBy: typeof parsed.updatedBy === "string" ? parsed.updatedBy : undefined,
+        });
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  };
+
   app.get(
     "/api/admin/settings",
     requireAdmin("settings:read"),
     async (req: AdminRequest, res: Response) => {
       try {
+        await hydrateAdminSchedule();
+        const withdrawalSchedule = getWithdrawalWindowInfo();
         let teamMembers: AdminTeamMember[] = [];
         if (ctx.supabase) {
           const { data, error } = await ctx.supabase
@@ -3034,7 +3177,7 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             payoutPhone: APP_CONFIG.WALLET.DEPOSIT_PHONES.STANDARD[0],
             minDepositEtb: 30,
             minWithdrawalEtb: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB,
-            withdrawalHours: `${APP_CONFIG.WALLET.WITHDRAWAL_START_HOUR}:00 AM – ${APP_CONFIG.WALLET.WITHDRAWAL_END_HOUR - 12}:00 PM`,
+            withdrawalHours: withdrawalSchedule.windowLabel,
             newUserBonusEtb: APP_CONFIG.BONUS.NEW_USER_ETB,
             inviteBonusEtb: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
             bonusMinWinsAfterDeposit: APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT,
@@ -3042,10 +3185,70 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             roundSeconds: APP_CONFIG.GAME.MATCHMAKING_SECONDS,
             transferFeePercent: Math.round(APP_CONFIG.WALLET.TRANSFER_FEE_PERCENT * 100),
           },
+          withdrawalSchedule,
         });
       } catch (err) {
         console.error("Admin settings error:", err);
         return res.status(500).json({ error: "Failed to load admin settings." });
+      }
+    },
+  );
+
+  app.put(
+    "/api/admin/settings/withdrawal-schedule",
+    requireAdmin("transactions:reconcile"),
+    async (req: AdminRequest, res: Response) => {
+      const schema = z.object({
+        mode: z.enum(["scheduled", "closed"]),
+        startTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/),
+        endTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/),
+      });
+
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: "Provide valid HH:MM start and end times and mode ('scheduled' or 'closed').",
+        });
+      }
+
+      const [startHour, startMinute] = parsed.data.startTime.split(":").map(Number);
+      const [endHour, endMinute] = parsed.data.endTime.split(":").map(Number);
+      const updatedAt = new Date().toISOString();
+
+      try {
+        const saved = setWithdrawalScheduleConfig({
+          mode: parsed.data.mode,
+          startHour,
+          startMinute,
+          endHour,
+          endMinute,
+          timezone: APP_CONFIG.WALLET.WITHDRAWAL_TIMEZONE,
+          updatedAt,
+          updatedBy: req.adminUser!.email,
+        });
+
+        try {
+          fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(saved, null, 2), "utf8");
+        } catch {
+          // Ignore tmpfs write errors in read-only runtimes
+        }
+
+        await recordAuditLog(
+          req,
+          req.adminUser!,
+          "settings.withdrawal_schedule",
+          "platform_settings",
+          "withdrawal_window",
+          { ...saved },
+        );
+
+        return res.status(200).json({
+          success: true,
+          withdrawalSchedule: getWithdrawalWindowInfo(),
+        });
+      } catch (err) {
+        console.error("Update withdrawal schedule error:", err);
+        return res.status(500).json({ error: "Failed to update withdrawal schedule." });
       }
     },
   );

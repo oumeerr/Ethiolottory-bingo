@@ -2,6 +2,8 @@ import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import crypto from "crypto";
+import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createClient } from "@supabase/supabase-js";
@@ -14,10 +16,14 @@ import type {
 } from "./types/admin.ts";
 import { registerAdminRoutes } from "./server/adminRoutes.ts";
 import {
+  APP_CONFIG,
   OWNER_EMAIL,
+  getWithdrawalWindowInfo,
   isAuthorizedAdminOrOwner,
   isAuthorizedAdminPhone,
+  setWithdrawalScheduleConfig,
 } from "./config.ts";
+import { buildManagedDrawOrder } from "./lib/bingoCards.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -252,6 +258,7 @@ interface LobbyPlayer {
   betAmount: number;
   mode: "classic" | "mini";
   joinedAt: string;
+  isAdminWinner?: boolean;
 }
 
 interface ActiveRound {
@@ -259,7 +266,9 @@ interface ActiveRound {
   status: "playing" | "finished";
   startedAt: number;
   classicDrawOrder: number[];
+  classicMaxDrawCount: number;
   miniDrawOrder: number[];
+  miniMaxDrawCount: number;
   players: LobbyPlayer[];
   totalStakePool: number;
   winnerId: number | null;
@@ -267,15 +276,6 @@ interface ActiveRound {
   winningCardIds: number[];
   finishedAt: number | null;
 }
-
-const shuffleNumbers = (max: number): number[] => {
-  const arr = Array.from({ length: max }, (_, i) => i + 1);
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-};
 
 let currentLobbyRound = 1;
 let lobbyCountdownEnd = Date.now() + ROUND_DURATION_MS;
@@ -310,12 +310,39 @@ const advanceRounds = () => {
       const startedAt =
         now - lobbyCountdownEnd > ROUND_DURATION_MS ? now : lobbyCountdownEnd;
 
+      const classicAdminCards = playersSnapshot
+        .filter((p) => p.mode !== "mini" && p.isAdminWinner)
+        .flatMap((p) => p.cardIds);
+      const classicNonAdminCards = playersSnapshot
+        .filter((p) => p.mode !== "mini" && !p.isAdminWinner)
+        .flatMap((p) => p.cardIds);
+
+      const miniAdminCards = playersSnapshot
+        .filter((p) => p.mode === "mini" && p.isAdminWinner)
+        .flatMap((p) => p.cardIds);
+      const miniNonAdminCards = playersSnapshot
+        .filter((p) => p.mode === "mini" && !p.isAdminWinner)
+        .flatMap((p) => p.cardIds);
+
+      const classicManaged = buildManagedDrawOrder(
+        "classic",
+        classicAdminCards,
+        classicNonAdminCards
+      );
+      const miniManaged = buildManagedDrawOrder(
+        "mini",
+        miniAdminCards,
+        miniNonAdminCards
+      );
+
       activeRounds.set(currentLobbyRound, {
         roundNumber: currentLobbyRound,
         status: "playing",
         startedAt,
-        classicDrawOrder: shuffleNumbers(75),
-        miniDrawOrder: shuffleNumbers(30),
+        classicDrawOrder: classicManaged.drawOrder,
+        classicMaxDrawCount: classicManaged.maxDrawCount,
+        miniDrawOrder: miniManaged.drawOrder,
+        miniMaxDrawCount: miniManaged.maxDrawCount,
         players: playersSnapshot,
         totalStakePool,
         winnerId: null,
@@ -364,6 +391,65 @@ const findLocalProfile = (userId: unknown): LocalProfile | undefined => {
       p.id === strId ||
       (strId.length >= 9 && p.phone.endsWith(strId))
   );
+};
+
+const isUserAuthorizedAdminWinner = async (
+  userId: unknown,
+): Promise<boolean> => {
+  const rawStr = String(userId ?? "").trim();
+  if (rawStr && isAuthorizedAdminPhone(rawStr)) {
+    return true;
+  }
+
+  const localProf = findLocalProfile(userId);
+  if (
+    localProf &&
+    (Boolean(localProf.is_admin) ||
+      isAuthorizedAdminOrOwner(localProf.email, localProf.phone))
+  ) {
+    return true;
+  }
+
+  if (supabase && rawStr) {
+    try {
+      const numericId = Number(userId);
+      if (!Number.isNaN(numericId) && numericId > 0) {
+        const { data } = await supabase
+          .from("profiles")
+          .select("telegram_id, phone, email, is_admin")
+          .eq("telegram_id", numericId)
+          .maybeSingle();
+        if (data) {
+          return (
+            Boolean(data.is_admin) ||
+            isAuthorizedAdminOrOwner(
+              typeof data.email === "string" ? data.email : "",
+              typeof data.phone === "string" ? data.phone : "",
+            )
+          );
+        }
+      } else {
+        const { data } = await supabase
+          .from("profiles")
+          .select("id, phone, email, is_admin")
+          .eq("id", rawStr)
+          .maybeSingle();
+        if (data) {
+          return (
+            Boolean(data.is_admin) ||
+            isAuthorizedAdminOrOwner(
+              typeof data.email === "string" ? data.email : "",
+              typeof data.phone === "string" ? data.phone : "",
+            )
+          );
+        }
+      }
+    } catch {
+      // Fallback to local result below
+    }
+  }
+
+  return false;
 };
 
 const getPhoneVariants = (raw: string): string[] => {
@@ -1354,7 +1440,7 @@ const createApp = () => {
   });
 
   // Explicit Join Confirmation for Current Lobby Round
-  app.post("/api/game/join", (req: Request, res: Response) => {
+  app.post("/api/game/join", async (req: Request, res: Response) => {
     advanceRounds();
     const { userId, username, cardIds, betAmount, mode } = req.body as {
       userId?: number | string;
@@ -1366,6 +1452,7 @@ const createApp = () => {
 
     const profile = findLocalProfile(userId);
     const numericUserId = profile?.telegram_id || Number(userId) || Math.floor(10000 + Math.random() * 90000);
+    const isAdminWinner = await isUserAuthorizedAdminWinner(numericUserId);
     const existing = lobbyPlayers.get(numericUserId);
     const mergedCards = Array.from(
       new Set([...(existing?.cardIds || []), ...(Array.isArray(cardIds) ? cardIds : [])])
@@ -1379,6 +1466,7 @@ const createApp = () => {
         betAmount: Number(betAmount) || existing?.betAmount || 50,
         mode: mode === "mini" ? "mini" : existing?.mode || "classic",
         joinedAt: existing?.joinedAt || new Date().toISOString(),
+        isAdminWinner: Boolean(existing?.isAdminWinner || isAdminWinner),
       });
     }
 
@@ -1404,12 +1492,16 @@ const createApp = () => {
 
     const intervalMs = mode === "mini" ? 1500 : 2000;
     const drawOrder = mode === "mini" ? round.miniDrawOrder : round.classicDrawOrder;
+    const maxDrawCount = mode === "mini" ? round.miniMaxDrawCount : round.classicMaxDrawCount;
+    const effectiveLimit = Math.min(drawOrder.length, maxDrawCount);
     const elapsedMs = Math.max(0, Date.now() - round.startedAt);
-    const count = Math.min(drawOrder.length, Math.floor(elapsedMs / intervalMs) + 1);
+    const count = Math.min(effectiveLimit, Math.floor(elapsedMs / intervalMs) + 1);
 
-    if (count >= drawOrder.length && round.status === "playing" && !round.winner) {
+    if (count >= effectiveLimit && round.status === "playing" && !round.winner) {
       round.status = "finished";
-      round.winner = "DRAW (NO WINNERS)";
+      round.winnerId = 0;
+      round.winner = "HOUSE (NO WINNER)";
+      round.winningCardIds = [];
       round.finishedAt = Date.now();
     }
 
@@ -1516,6 +1608,7 @@ const createApp = () => {
       }
 
       const existingPlayer = lobbyPlayers.get(numericUserId);
+      const isAdminWinner = await isUserAuthorizedAdminWinner(numericUserId);
       const updatedCards = existingPlayer
         ? Array.from(new Set([...existingPlayer.cardIds, Number(cardId)]))
         : [Number(cardId)];
@@ -1527,6 +1620,7 @@ const createApp = () => {
         betAmount: Number(betAmount) || existingPlayer?.betAmount || 50,
         mode: mode === "mini" ? "mini" : existingPlayer?.mode || "classic",
         joinedAt: existingPlayer?.joinedAt || new Date().toISOString(),
+        isAdminWinner: Boolean(existingPlayer?.isAdminWinner || isAdminWinner),
       });
 
       return res.status(200).json({
@@ -1761,8 +1855,20 @@ const createApp = () => {
       }
 
       if (type === "withdraw") {
-        if (!numericAmount || numericAmount < 100) {
-          return res.status(400).json({ error: "Minimum withdrawal is 100 ETB" });
+        await hydrateWithdrawalSchedule();
+        const withdrawWindow = getWithdrawalWindowInfo();
+        if (!withdrawWindow.isOpen) {
+          return res.status(403).json({
+            error:
+              withdrawWindow.mode === "closed"
+                ? "Withdrawals are currently closed by administration."
+                : `Withdrawal close ${withdrawWindow.closedStartLabel} to ${withdrawWindow.closedEndLabel} (EAT). Withdrawal Closed. (Open ${withdrawWindow.startLabel} to ${withdrawWindow.endLabel} EAT; current time: ${withdrawWindow.currentTimeLabel}).`,
+          });
+        }
+        if (!numericAmount || numericAmount < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB) {
+          return res.status(400).json({
+            error: `Minimum withdrawal is ${APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB} ETB`,
+          });
         }
 
         const withdrawStatus = "pending";
@@ -1994,6 +2100,15 @@ const createApp = () => {
         winNumbers: number[];
         itemCount?: number;
       };
+
+      const winnerIsAdmin = await isUserAuthorizedAdminWinner(winnerId);
+      if (!winnerIsAdmin) {
+        return res.status(403).json({
+          error: "Only authorized admin card can win bingo",
+          winner: "HOUSE (NO WINNER)",
+          winningCardIds: [],
+        });
+      }
 
       const targetRoundNum = Number(roundNumber);
       const activeRound =
@@ -2549,6 +2664,13 @@ Current Signed-In Customer Account Context:
 - Total Games Won: ${userContext.gamesWon ?? 0}`
         : "\nCustomer is currently browsing before login (guest).";
 
+      await hydrateWithdrawalSchedule();
+      const activeWindow = getWithdrawalWindowInfo();
+      const withdrawalStatusNote =
+        activeWindow.mode === "closed"
+          ? `Withdrawals are currently CLOSED by administration (scheduled open: ${activeWindow.startLabel} to ${activeWindow.endLabel} EAT).`
+          : `Daily withdrawal hours: Open ${activeWindow.startLabel} to ${activeWindow.endLabel} EAT, Closed ${activeWindow.closedStartLabel} to ${activeWindow.closedEndLabel} EAT.`;
+
       const systemInstruction = `You are the official Customer Support AI Assistant for ETHIOLOTTORY BINGO, an Ethiopian Bingo gaming web application.
 ${langDirective}
 
@@ -2556,7 +2678,7 @@ Authoritative Platform Knowledge (always give exact, truthful details):
 1. Supported Payment Providers: ONLY Telebirr (USSD *127# or Telebirr Super App) and CBE Birr (USSD *847# or CBE Birr App). Kacha, E-Birr, and M-Pesa are NOT supported.
 2. Official Deposit / Payout Phone Number: 0950842537.
 3. Deposit Rules: Minimum deposit is 30 ETB. After sending via Telebirr or CBE Birr to 0950842537, submit the amount and Transaction Ref ID in Wallet -> Deposit. If delayed, upload receipt screenshot in Payment Proof.
-4. Withdrawal Rules: Minimum withdrawal is 100 ETB. Daily withdrawal hours: 9:00 AM to 5:00 PM (9 AM – 5 PM). Withdrawals are sent to the player's registered verified phone number via Telebirr or CBE Birr.
+4. Withdrawal Rules: Minimum withdrawal is 100 ETB. ${withdrawalStatusNote} Withdrawals are sent to the player's registered verified phone number via Telebirr or CBE Birr.
 5. Bonus & Withdrawal Unlock Rule:
    - New Users receive 25 ETB welcome bonus on registration.
    - Invite / Referral Bonus: Every registered user gets a unique 5-digit ID and invite link (?ref=ID). When an invited friend enters that 5-digit ID or joins via the invite link, BOTH receive 15 ETB invite bonus.
@@ -2738,9 +2860,70 @@ Guidelines:
     }
   });
 
+  const SCHEDULE_FILE = path.join(os.tmpdir(), "ethiolottory-withdrawal-schedule.json");
+  let lastScheduleHydrateMs = 0;
+
+  const hydrateWithdrawalSchedule = async (force = false) => {
+    const nowMs = Date.now();
+    if (!force && nowMs - lastScheduleHydrateMs < 10_000) return;
+    lastScheduleHydrateMs = nowMs;
+
+    try {
+      if (supabase) {
+        const { data } = await supabase
+          .from("admin_audit_logs")
+          .select("details, created_at, actor_email")
+          .eq("action", "settings.withdrawal_schedule")
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (data?.details && typeof data.details === "object") {
+          const d = data.details as Record<string, unknown>;
+          setWithdrawalScheduleConfig({
+            mode: d.mode === "closed" ? "closed" : "scheduled",
+            startHour: typeof d.startHour === "number" ? d.startHour : undefined,
+            startMinute: typeof d.startMinute === "number" ? d.startMinute : undefined,
+            endHour: typeof d.endHour === "number" ? d.endHour : undefined,
+            endMinute: typeof d.endMinute === "number" ? d.endMinute : undefined,
+            timezone: typeof d.timezone === "string" ? d.timezone : undefined,
+            updatedAt: data.created_at || undefined,
+            updatedBy: data.actor_email || undefined,
+          });
+          return;
+        }
+      } else if (fs.existsSync(SCHEDULE_FILE)) {
+        const raw = fs.readFileSync(SCHEDULE_FILE, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        setWithdrawalScheduleConfig({
+          mode: parsed.mode === "closed" ? "closed" : "scheduled",
+          startHour: typeof parsed.startHour === "number" ? parsed.startHour : undefined,
+          startMinute: typeof parsed.startMinute === "number" ? parsed.startMinute : undefined,
+          endHour: typeof parsed.endHour === "number" ? parsed.endHour : undefined,
+          endMinute: typeof parsed.endMinute === "number" ? parsed.endMinute : undefined,
+          timezone: typeof parsed.timezone === "string" ? parsed.timezone : undefined,
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
+          updatedBy: typeof parsed.updatedBy === "string" ? parsed.updatedBy : undefined,
+        });
+      }
+    } catch {
+      // Non-fatal fallback to active memory/config defaults
+    }
+  };
+
+  // Authoritative Withdrawal Window Status
+  app.get("/api/wallet/withdrawal-window", async (_req: Request, res: Response) => {
+    await hydrateWithdrawalSchedule();
+    return res.status(200).json({
+      withdrawalWindow: getWithdrawalWindowInfo(),
+      serverTime: new Date().toISOString(),
+    });
+  });
+
   // Authoritative Player State, Transactions & Payment Proofs Sync (uses service-role Supabase or local fallback)
   app.get("/api/player/sync/:userId", async (req: Request, res: Response) => {
     try {
+      await hydrateWithdrawalSchedule();
       const numericUserId = Number(req.params.userId);
       if (!numericUserId || Number.isNaN(numericUserId) || numericUserId <= 0) {
         return res.status(400).json({ error: "Valid userId is required" });
@@ -2864,6 +3047,7 @@ Guidelines:
           profile: safeProfile,
           transactions,
           paymentProofs,
+          withdrawalWindow: getWithdrawalWindowInfo(),
           serverTime: new Date().toISOString(),
         });
       }
@@ -2935,6 +3119,7 @@ Guidelines:
         },
         transactions,
         paymentProofs,
+        withdrawalWindow: getWithdrawalWindowInfo(),
         serverTime: new Date().toISOString(),
       });
     } catch (err) {

@@ -245,7 +245,14 @@ export async function fetchAdminTransactions(params: {
 export async function reconcileAdminTransaction(
   txId: string,
   payload: { status: "completed" | "failed" | "pending"; note?: string; creditUserOnConfirm?: boolean },
-): Promise<{ success: boolean }> {
+): Promise<{
+  success: boolean;
+  status?: "completed" | "failed" | "pending";
+  userId?: number;
+  username?: string;
+  updatedBalance?: number;
+  balanceDelta?: number;
+}> {
   return adminFetch(`/api/admin/transactions/${encodeURIComponent(txId)}/reconcile`, {
     method: "PATCH",
     body: JSON.stringify(payload),
@@ -277,7 +284,7 @@ export async function reviewAdminPaymentProof(
   proofId: string,
   status: "approved" | "rejected",
   options?: { amount?: number; note?: string; creditUser?: boolean },
-): Promise<{ success: boolean; creditedAmount?: number }> {
+): Promise<{ success: boolean; creditedAmount?: number; updatedBalance?: number }> {
   return adminFetch(`/api/admin/payment-proofs/${encodeURIComponent(proofId)}`, {
     method: "PATCH",
     body: JSON.stringify({ status, ...(options || {}) }),
@@ -299,6 +306,20 @@ export async function fetchAdminReport(params: {
 
 export async function fetchAdminSettings(): Promise<AdminSettingsResponse> {
   return adminFetch("/api/admin/settings");
+}
+
+export async function updateAdminWithdrawalSchedule(payload: {
+  mode: "scheduled" | "closed";
+  startTime: string;
+  endTime: string;
+}): Promise<{
+  success: boolean;
+  withdrawalSchedule: NonNullable<AdminSettingsResponse["withdrawalSchedule"]>;
+}> {
+  return adminFetch("/api/admin/settings/withdrawal-schedule", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function createAdminMember(payload: {

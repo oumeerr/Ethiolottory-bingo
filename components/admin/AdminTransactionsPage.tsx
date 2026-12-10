@@ -11,6 +11,9 @@ import {
   X,
   Trash2,
   Eraser,
+  Check,
+  ArrowDownCircle,
+  ArrowUpCircle,
 } from "lucide-react";
 import {
   fetchAdminTransactions,
@@ -70,6 +73,7 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
   const [proofNote, setProofNote] = useState("");
   const [proofCreditUser, setProofCreditUser] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [quickBusyTxId, setQuickBusyTxId] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -79,9 +83,9 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
     return () => clearTimeout(timer);
   }, [search]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const res = await fetchAdminTransactions({
         type: typeFilter,
@@ -92,15 +96,54 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
       });
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load transactions.");
+      if (!silent) {
+        setError(err instanceof Error ? err.message : "Failed to load transactions.");
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [typeFilter, statusFilter, debouncedSearch, page]);
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
+    const timer = window.setInterval(() => {
+      void loadData(true);
+    }, 10000);
+    return () => clearInterval(timer);
   }, [loadData]);
+
+  const handleQuickApproveOrReject = async (
+    tx: AdminTransactionRecord,
+    decision: "completed" | "failed",
+  ) => {
+    if (!canReconcile || quickBusyTxId) return;
+    setQuickBusyTxId(tx.id);
+    setError(null);
+    setActionBanner(null);
+    try {
+      const isDeposit = tx.type === "deposit";
+      const res = await reconcileAdminTransaction(tx.id, {
+        status: decision,
+        creditUserOnConfirm: isDeposit && decision === "completed",
+        note:
+          decision === "completed"
+            ? `Approved ${tx.type} via Admin Transactions Dashboard`
+            : `Rejected ${tx.type} via Admin Transactions Dashboard`,
+      });
+      const balMsg =
+        typeof res.updatedBalance === "number"
+          ? ` Synced player balance: ${res.updatedBalance.toLocaleString()} ETB.`
+          : "";
+      setActionBanner(
+        `${isDeposit ? "Deposit" : "Withdrawal"} (${tx.amount.toLocaleString()} ETB) for ${tx.username || `ID ${tx.user_id}`} ${decision === "completed" ? "approved" : "rejected"}.${balMsg}`,
+      );
+      await loadData(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update transaction.");
+    } finally {
+      setQuickBusyTxId(null);
+    }
+  };
 
   const openReconcileModal = (tx: AdminTransactionRecord) => {
     setReconcileTx(tx);
@@ -116,14 +159,18 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
     setError(null);
     setActionBanner(null);
     try {
-      await reconcileAdminTransaction(reconcileTx.id, {
+      const res = await reconcileAdminTransaction(reconcileTx.id, {
         status: reconcileStatus,
         note: reconcileNote.trim() || undefined,
         creditUserOnConfirm,
       });
-      setActionBanner(`Transaction ${reconcileTx.id} updated to ${reconcileStatus}.`);
+      const balMsg =
+        typeof res.updatedBalance === "number"
+          ? ` Synced player balance: ${res.updatedBalance.toLocaleString()} ETB.`
+          : "";
+      setActionBanner(`Transaction ${reconcileTx.id} updated to ${reconcileStatus}.${balMsg}`);
       setReconcileTx(null);
-      await loadData();
+      await loadData(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to reconcile transaction.");
     } finally {
@@ -165,11 +212,15 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
         res.creditedAmount && res.creditedAmount > 0
           ? ` Credited ${res.creditedAmount.toLocaleString()} ETB to player.`
           : "";
+      const syncedMsg =
+        typeof res.updatedBalance === "number"
+          ? ` Synced balance: ${res.updatedBalance.toLocaleString()} ETB.`
+          : "";
       setActionBanner(
-        `Payment proof ${reviewProof.proof.ref_id} marked as ${reviewProof.decision}.${creditedMsg}`,
+        `Payment proof ${reviewProof.proof.ref_id} marked as ${reviewProof.decision}.${creditedMsg}${syncedMsg}`,
       );
       setReviewProof(null);
-      await loadData();
+      await loadData(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to review payment proof.");
     } finally {
@@ -241,6 +292,7 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
 
   const summary = data?.summary;
   const txPage = data?.transactions;
+  const pendingApprovals = data?.pendingApprovals || [];
   const paymentProofs = data?.paymentProofs || [];
 
   return (
@@ -383,6 +435,155 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
         </select>
       </div>
 
+      {/* Pending Deposit & Withdrawal Approvals Queue */}
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100 transition-colors">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Deposit & Withdrawal Approvals (Sync Balance)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Approve Telebirr/CBE deposits to credit player balance or approve/reject withdrawal payouts.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-bold">
+              {summary?.pendingDepositsCount ?? pendingApprovals.filter((t) => t.type === "deposit").length} Deposits
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold">
+              {summary?.pendingWithdrawalsCount ??
+                pendingApprovals.filter((t) => t.type === "withdrawal" || t.type === "withdraw").length}{" "}
+              Withdrawals
+            </span>
+          </div>
+        </div>
+
+        {pendingApprovals.length === 0 ? (
+          <div className="px-6 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            No pending deposits or withdrawals waiting for approval.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {pendingApprovals.map((tx) => {
+              const isDeposit = tx.type === "deposit";
+              const currentBal = Number(tx.user_balance ?? 0);
+              const syncedOnApprove = isDeposit
+                ? Number((currentBal + tx.amount).toFixed(2))
+                : currentBal;
+              const syncedOnReject = isDeposit
+                ? currentBal
+                : Number((currentBal + tx.amount).toFixed(2));
+              const meta = (tx.metadata || {}) as Record<string, unknown>;
+              const acctNum = typeof meta.accountNumber === "string" ? meta.accountNumber : "";
+              const acctHolder = typeof meta.accountHolder === "string" ? meta.accountHolder : "";
+              const isBusy = quickBusyTxId === tx.id;
+
+              return (
+                <div
+                  key={`pending-appr-${tx.id}`}
+                  className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                >
+                  <div className="flex items-start gap-3 min-w-[240px]">
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        isDeposit
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {isDeposit ? (
+                        <ArrowDownCircle className="w-5 h-5" />
+                      ) : (
+                        <ArrowUpCircle className="w-5 h-5" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                            isDeposit
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          }`}
+                        >
+                          {isDeposit ? "Deposit" : "Withdrawal"}
+                        </span>
+                        <span className="text-sm font-bold text-slate-900 dark:text-white">
+                          {tx.username || `Player_${tx.user_id}`}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                          ID: {tx.user_id}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{tx.payment_provider || "Telebirr"}</span>
+                        {tx.external_ref && (
+                          <span className="font-mono">• Ref: {tx.external_ref}</span>
+                        )}
+                        {acctHolder && <span>• {acctHolder}</span>}
+                        {acctNum && <span className="font-mono">({acctNum})</span>}
+                        <span>• {new Date(tx.created_at).toLocaleString()}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 ml-auto">
+                    <div className="text-right">
+                      <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                        {isDeposit ? "+" : "-"}
+                        {tx.amount.toLocaleString()} ETB
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Balance: {currentBal.toLocaleString()} ETB →{" "}
+                        <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                          Approve: {syncedOnApprove.toLocaleString()}
+                        </span>
+                        {!isDeposit && (
+                          <>
+                            {" "}
+                            /{" "}
+                            <span className="text-amber-600 dark:text-amber-400 font-bold">
+                              Reject: {syncedOnReject.toLocaleString()}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {canReconcile ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(quickBusyTxId) || submitting}
+                          onClick={() => void handleQuickApproveOrReject(tx, "completed")}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{isBusy ? "Syncing..." : "Approve"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(quickBusyTxId) || submitting}
+                          onClick={() => void handleQuickApproveOrReject(tx, "failed")}
+                          className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-slate-400 dark:text-slate-500">
+                        Read-only
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Transactions Table */}
       <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100 transition-colors">
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between flex-wrap gap-3">
@@ -466,6 +667,7 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                 <th className="py-3.5 px-4">Player</th>
                 <th className="py-3.5 px-4">Type & Provider</th>
                 <th className="py-3.5 px-4 text-right">Amount</th>
+                <th className="py-3.5 px-4 text-right">Player Balance</th>
                 <th className="py-3.5 px-4">Status</th>
                 <th className="py-3.5 px-4">Audit</th>
                 <th className="py-3.5 px-5 text-right">Action</th>
@@ -474,13 +676,13 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
               {loading && !txPage ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400 dark:text-slate-500 text-xs">
+                  <td colSpan={9} className="py-12 text-center text-slate-400 dark:text-slate-500 text-xs">
                     Loading transactions...
                   </td>
                 </tr>
               ) : !txPage || txPage.items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-slate-400 text-xs">
+                  <td colSpan={9} className="py-12 text-center text-slate-500 dark:text-slate-400 text-xs">
                     No transactions match the selected filters.
                   </td>
                 </tr>
@@ -540,6 +742,11 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 dark:text-white">
                         {tx.amount.toLocaleString()} ETB
                       </td>
+                      <td className="py-3.5 px-4 text-right font-mono tabular-nums text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        {typeof tx.user_balance === "number"
+                          ? `${tx.user_balance.toLocaleString()} ETB`
+                          : "-"}
+                      </td>
                       <td className="py-3.5 px-4">
                         <StatusLabel tone={statusTone} label={tx.status} />
                       </td>
@@ -553,13 +760,38 @@ const AdminTransactionsPage: React.FC<AdminTransactionsPageProps> = ({ canReconc
                       </td>
                       <td className="py-3.5 px-5 text-right">
                         {canReconcile ? (
-                          <button
-                            type="button"
-                            onClick={() => openReconcileModal(tx)}
-                            className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1628] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap cursor-pointer"
-                          >
-                            Reconcile
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {tx.status === "pending" &&
+                              (tx.type === "deposit" ||
+                                tx.type === "withdrawal" ||
+                                tx.type === "withdraw") && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(quickBusyTxId) || submitting}
+                                    onClick={() => void handleQuickApproveOrReject(tx, "completed")}
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                  >
+                                    {quickBusyTxId === tx.id ? "..." : "Approve"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(quickBusyTxId) || submitting}
+                                    onClick={() => void handleQuickApproveOrReject(tx, "failed")}
+                                    className="px-2.5 py-1.5 rounded-lg border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
+                                  >
+                                    Reject
+                                  </button>
+                                </>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => openReconcileModal(tx)}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1628] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap cursor-pointer"
+                            >
+                              Reconcile
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs text-slate-400 dark:text-slate-500">
                             Read-only

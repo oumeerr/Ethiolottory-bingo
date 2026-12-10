@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { Language, User } from "../types";
-import { APP_CONFIG } from "../config";
+import { APP_CONFIG, isAuthorizedAdminOrOwner } from "../config";
 import { generateCard, generateMiniCard } from "../services/constants";
+import { buildManagedDrawOrder } from "../lib/bingoCards";
 import { soundEngine } from "../services/soundEngine";
 import { createTranslator } from "../services/i18n";
 import { safeReadJson } from "../lib/safeJson";
@@ -52,6 +53,9 @@ const GameView: React.FC<GameViewProps> = ({
   const prevGameStateRef = useRef<"matchmaking" | "playing" | "finished">(
     roundNumber ? "playing" : "matchmaking",
   );
+  const isAdminPlayer =
+    isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) ||
+    Boolean(user.isAdmin);
 
   useEffect(() => {
     isAutoPlayRef.current = isAutoPlay;
@@ -223,6 +227,43 @@ const GameView: React.FC<GameViewProps> = ({
       const winAmountPerCard = Math.floor(totalWinPool / (winnersCount || 1));
       const totalWinnings = winnersCount * winAmountPerCard;
 
+      if (!isAdminPlayer) {
+        try {
+          const res = await fetch("/api/game/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              roundNumber,
+              winnerId: user.telegram_id || user.id,
+              winnerUsername: user.username,
+              prizeAmount: totalWinnings,
+              cardId: actualWinners[0] || cardIds[0],
+              winningCardIds: actualWinners,
+              mode,
+              calledNumbers: drawnNumbersRef.current,
+              winNumbers:
+                actualWinners.length > 0
+                  ? Array.from(markedByCardRef.current[actualWinners[0]])
+                  : [],
+              itemCount: serverPlayerCount,
+            }),
+          });
+          const errData = await safeReadJson<{
+            winningCardIds?: number[];
+            winner?: string;
+          }>(res);
+          setWinnings(0);
+          setWinningCardIds(errData.winningCardIds || []);
+          setWinner(errData.winner || "HOUSE (NO WINNER)");
+        } catch {
+          setWinnings(0);
+          setWinningCardIds([]);
+          setWinner("HOUSE (NO WINNER)");
+        }
+        setGameState("finished");
+        return;
+      }
+
       try {
         const res = await fetch("/api/game/complete", {
           method: "POST",
@@ -244,14 +285,14 @@ const GameView: React.FC<GameViewProps> = ({
           }),
         });
 
-        if (res.status === 409) {
+        if (!res.ok) {
           const conflictData = await safeReadJson<{
             winningCardIds?: number[];
             winner?: string;
           }>(res);
           setWinnings(0);
           setWinningCardIds(conflictData.winningCardIds || []);
-          setWinner(conflictData.winner || "Another Player");
+          setWinner(conflictData.winner || "HOUSE (NO WINNER)");
           setGameState("finished");
           return;
         }
@@ -281,6 +322,7 @@ const GameView: React.FC<GameViewProps> = ({
       betAmount,
       cardIds,
       checkWinForCard,
+      isAdminPlayer,
       mode,
       roundNumber,
       serverPlayerCount,
@@ -434,9 +476,13 @@ const GameView: React.FC<GameViewProps> = ({
       };
     }
 
-    const poolSize = mode === "mini" ? 30 : 75;
-    const pool = Array.from({ length: poolSize }, (_, i) => i + 1);
-    const shuffled = [...pool].sort(() => Math.random() - 0.5);
+    const managed = buildManagedDrawOrder(
+      mode,
+      isAdminPlayer ? cardIds : [],
+      isAdminPlayer ? [] : cardIds,
+    );
+    const shuffled = managed.drawOrder;
+    const drawLimit = Math.min(shuffled.length, managed.maxDrawCount);
     let idx = 0;
 
     const intervalMs =
@@ -454,10 +500,12 @@ const GameView: React.FC<GameViewProps> = ({
         return;
       }
 
-      if (idx >= poolSize) {
+      if (idx >= drawLimit) {
         if (callInterval.current) clearInterval(callInterval.current);
+        setWinnings(0);
+        setWinningCardIds([]);
         setGameState("finished");
-        setWinner("DRAW");
+        setWinner("HOUSE (NO WINNER)");
         return;
       }
 
@@ -487,6 +535,7 @@ const GameView: React.FC<GameViewProps> = ({
     roundNumber,
     betAmount,
     serverStakePool,
+    isAdminPlayer,
     user.id,
     user.telegram_id,
     user.username,

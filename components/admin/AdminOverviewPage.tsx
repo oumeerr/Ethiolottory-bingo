@@ -1,34 +1,97 @@
-import React, { useEffect, useState } from "react";
-import { RefreshCw, AlertCircle, Users, Gamepad2, Wallet, ShieldCheck } from "lucide-react";
-import { fetchAdminOverview } from "../../services/adminApi";
-import type { AdminOverviewResponse, AdminPageId } from "../../types/admin";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  RefreshCw,
+  AlertCircle,
+  Users,
+  Gamepad2,
+  Wallet,
+  ShieldCheck,
+  ArrowDownCircle,
+  ArrowUpCircle,
+  Check,
+  X,
+} from "lucide-react";
+import {
+  fetchAdminOverview,
+  reconcileAdminTransaction,
+} from "../../services/adminApi";
+import type {
+  AdminOverviewResponse,
+  AdminPageId,
+  AdminTransactionRecord,
+} from "../../types/admin";
 import { AdminBarChart, StatusLabel } from "./AdminCharts";
 
 interface AdminOverviewPageProps {
   onNavigate: (page: AdminPageId) => void;
+  canReconcile?: boolean;
 }
 
-const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => {
+const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
+  onNavigate,
+  canReconcile = false,
+}) => {
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
+  const [busyTxId, setBusyTxId] = useState<string | null>(null);
 
-  const loadOverview = async () => {
-    setLoading(true);
-    setError(null);
+  const loadOverview = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const res = await fetchAdminOverview();
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load overview metrics.");
+      if (!silent) {
+        setError(err instanceof Error ? err.message : "Failed to load overview metrics.");
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    void loadOverview();
-  }, []);
+    void loadOverview(false);
+    const timer = window.setInterval(() => {
+      void loadOverview(true);
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [loadOverview]);
+
+  const handleQuickApproval = async (
+    tx: AdminTransactionRecord,
+    decision: "completed" | "failed",
+  ) => {
+    if (!canReconcile || busyTxId) return;
+    setBusyTxId(tx.id);
+    setError(null);
+    setApprovalBanner(null);
+    try {
+      const isDeposit = tx.type === "deposit";
+      const res = await reconcileAdminTransaction(tx.id, {
+        status: decision,
+        creditUserOnConfirm: isDeposit && decision === "completed",
+        note:
+          decision === "completed"
+            ? `Quick approved ${tx.type} from Admin Overview`
+            : `Quick rejected ${tx.type} from Admin Overview`,
+      });
+      const balInfo =
+        typeof res.updatedBalance === "number"
+          ? ` Synced player balance: ${res.updatedBalance.toLocaleString()} ETB.`
+          : "";
+      setApprovalBanner(
+        `${isDeposit ? "Deposit" : "Withdrawal"} (${tx.amount.toLocaleString()} ETB) for ${tx.username || `ID ${tx.user_id}`} marked ${decision}.${balInfo}`,
+      );
+      await loadOverview(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update request.");
+    } finally {
+      setBusyTxId(null);
+    }
+  };
 
   if (loading && !data) {
     return (
@@ -69,6 +132,7 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
 
   if (!data) return null;
   const { kpis } = data;
+  const pendingApprovals = data.pendingApprovals || [];
 
   return (
     <div className="space-y-6">
@@ -92,6 +156,26 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
           Refresh Metrics
         </button>
       </div>
+
+      {error && (
+        <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-red-200 dark:border-red-500/30 p-4 text-xs font-semibold text-red-700 dark:text-red-300 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {approvalBanner && (
+        <div className="bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-500/30 rounded-2xl px-4 py-3 text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+          <span>{approvalBanner}</span>
+          <button
+            type="button"
+            onClick={() => setApprovalBanner(null)}
+            className="text-emerald-700 dark:text-emerald-300"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -164,6 +248,157 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({ onNavigate }) => 
             {kpis.bonusLiabilityTotal.toLocaleString()} ETB
           </div>
         </button>
+      </div>
+
+      {/* Pending Deposit & Withdrawal Approvals (Live Balance Sync) */}
+      <div className="bg-white dark:bg-[#0F1D32] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100 transition-colors">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Deposit & Withdrawal Approvals (Live Balance Sync)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Approving a deposit credits the player&apos;s balance immediately. Rejecting a withdrawal refunds their held balance.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
+              {pendingApprovals.length} pending
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate("transactions")}
+              className="text-xs font-semibold text-slate-700 hover:text-slate-900 dark:text-sky-400 dark:hover:text-sky-300 underline cursor-pointer"
+            >
+              Open Full Ledger
+            </button>
+          </div>
+        </div>
+
+        {pendingApprovals.length === 0 ? (
+          <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            All player deposits and withdrawals have been reconciled.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {pendingApprovals.map((tx) => {
+              const isDeposit = tx.type === "deposit";
+              const currentBal = Number(tx.user_balance ?? 0);
+              const syncedOnApprove = isDeposit
+                ? Number((currentBal + tx.amount).toFixed(2))
+                : currentBal;
+              const syncedOnReject = isDeposit
+                ? currentBal
+                : Number((currentBal + tx.amount).toFixed(2));
+              const meta = (tx.metadata || {}) as Record<string, unknown>;
+              const acctNum = typeof meta.accountNumber === "string" ? meta.accountNumber : "";
+              const acctHolder = typeof meta.accountHolder === "string" ? meta.accountHolder : "";
+              const isBusy = busyTxId === tx.id;
+
+              return (
+                <div
+                  key={tx.id}
+                  className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                >
+                  <div className="flex items-start gap-3 min-w-[240px]">
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        isDeposit
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {isDeposit ? (
+                        <ArrowDownCircle className="w-5 h-5" />
+                      ) : (
+                        <ArrowUpCircle className="w-5 h-5" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                            isDeposit
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          }`}
+                        >
+                          {isDeposit ? "Deposit" : "Withdrawal"}
+                        </span>
+                        <span className="text-sm font-bold text-slate-900 dark:text-white">
+                          {tx.username || `Player_${tx.user_id}`}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                          ID: {tx.user_id}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{tx.payment_provider || "Telebirr"}</span>
+                        {tx.external_ref && (
+                          <span className="font-mono">• Ref: {tx.external_ref}</span>
+                        )}
+                        {acctHolder && <span>• {acctHolder}</span>}
+                        {acctNum && <span className="font-mono">({acctNum})</span>}
+                        <span>• {new Date(tx.created_at).toLocaleString()}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 ml-auto">
+                    <div className="text-right">
+                      <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                        {isDeposit ? "+" : "-"}
+                        {tx.amount.toLocaleString()} ETB
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Bal: {currentBal.toLocaleString()} ETB →{" "}
+                        <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                          Approve: {syncedOnApprove.toLocaleString()}
+                        </span>
+                        {!isDeposit && (
+                          <>
+                            {" "}
+                            /{" "}
+                            <span className="text-amber-600 dark:text-amber-400 font-bold">
+                              Reject: {syncedOnReject.toLocaleString()}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {canReconcile ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyTxId)}
+                          onClick={() => void handleQuickApproval(tx, "completed")}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{isBusy ? "Syncing..." : "Approve"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyTxId)}
+                          onClick={() => void handleQuickApproval(tx, "failed")}
+                          className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-slate-400 dark:text-slate-500">
+                        Read-only
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Charts Row */}

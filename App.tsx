@@ -10,7 +10,7 @@ import {
   PaymentProofItem,
 } from "./types";
 import { createTranslator, LANGUAGE_META } from "./services/i18n";
-import { isAuthorizedAdminOrOwner } from "./config";
+import { isAuthorizedAdminOrOwner, type WithdrawalWindowInfo } from "./config";
 import { supabase } from "./services/supabaseClient";
 import { getUserReferralId } from "./lib/utils";
 import { safeReadJson } from "./lib/safeJson";
@@ -113,6 +113,7 @@ const PlayerApp: React.FC = () => {
 
   const [syncedTransactions, setSyncedTransactions] = useState<Transaction[]>([]);
   const [syncedPaymentProofs, setSyncedPaymentProofs] = useState<PaymentProofItem[]>([]);
+  const [syncedWithdrawalWindow, setSyncedWithdrawalWindow] = useState<WithdrawalWindowInfo | null>(null);
   const [liveNotif, setLiveNotif] = useState<{
     id: string;
     type: "success" | "warning" | "error";
@@ -192,7 +193,12 @@ const PlayerApp: React.FC = () => {
         };
         transactions?: Transaction[];
         paymentProofs?: PaymentProofItem[];
+        withdrawalWindow?: WithdrawalWindowInfo;
       }>(res);
+
+      if (data.withdrawalWindow) {
+        setSyncedWithdrawalWindow(data.withdrawalWindow);
+      }
 
       const incomingProfile = data.profile;
       const incomingTxs = Array.isArray(data.transactions) ? data.transactions : [];
@@ -1136,6 +1142,7 @@ const PlayerApp: React.FC = () => {
                   setUser={setUser}
                   lang={lang}
                   syncedTransactions={syncedTransactions}
+                  syncedWithdrawalWindow={syncedWithdrawalWindow}
                   onSyncNow={syncPlayerData}
                 />
               )}

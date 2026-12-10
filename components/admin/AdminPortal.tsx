@@ -295,7 +295,10 @@ const AdminPortalContent: React.FC = () => {
           key={`${resolvedPage}-${refreshTick}`}
         >
           {resolvedPage === "overview" && (
-            <AdminOverviewPage onNavigate={setActivePage} />
+            <AdminOverviewPage
+              onNavigate={setActivePage}
+              canReconcile={hasPermission("transactions:reconcile")}
+            />
           )}
           {resolvedPage === "users" && <AdminUsersPage admin={admin} />}
           {resolvedPage === "games" && <AdminGamesPage admin={admin} />}

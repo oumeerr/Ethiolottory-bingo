@@ -86,6 +86,7 @@ export interface AdminOverviewResponse {
   revenueSeries: DailySeriesPoint[];
   serviceHealth: ServiceHealthItem[];
   recentActivity: AdminActivityItem[];
+  pendingApprovals?: AdminTransactionRecord[];
 }
 
 export interface AdminUserRecord {
@@ -197,6 +198,8 @@ export interface AdminTransactionRecord {
   user_id: number;
   username?: string;
   phone?: string;
+  user_balance?: number;
+  user_bonus_balance?: number;
   amount: number;
   type: "deposit" | "withdrawal" | "withdraw" | "transfer" | "game_reward" | "referral_bonus";
   status: "pending" | "completed" | "failed";
@@ -230,10 +233,13 @@ export interface AdminTransactionsResponse {
     totalVolume: number;
     pendingCount: number;
     pendingAmount: number;
+    pendingDepositsCount?: number;
+    pendingWithdrawalsCount?: number;
     confirmedCount: number;
     failedCount: number;
   };
   transactions: PaginatedResponse<AdminTransactionRecord>;
+  pendingApprovals?: AdminTransactionRecord[];
   paymentProofs: AdminPaymentProofRecord[];
 }
 
@@ -284,6 +290,21 @@ export interface AdminSettingsResponse {
     houseFeePercent: number;
     roundSeconds: number;
     transferFeePercent: number;
+  };
+  withdrawalSchedule?: {
+    mode: "scheduled" | "closed";
+    isOpen: boolean;
+    startTime: string;
+    endTime: string;
+    startLabel: string;
+    endLabel: string;
+    closedStartLabel?: string;
+    closedEndLabel?: string;
+    timezone: string;
+    windowLabel: string;
+    currentTimeLabel: string;
+    updatedAt?: string;
+    updatedBy?: string;
   };
 }
 
