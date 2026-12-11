@@ -13,10 +13,13 @@ import {
   TrendingDown,
   Info,
   Eraser,
+  ShieldCheck,
+  ShieldAlert,
 } from "lucide-react";
 import {
   fetchAdminUsers,
   updateAdminUser,
+  setAdminUserVerification,
   deleteAdminUser,
   clearAdminHistory,
 } from "../../services/adminApi";
@@ -58,6 +61,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
   const [bonusDeltaAmount, setBonusDeltaAmount] = useState<string>("");
   const [bonusSetAmount, setBonusSetAmount] = useState<string>("");
   const [markDeposited, setMarkDeposited] = useState<boolean>(false);
+  const [markVerified, setMarkVerified] = useState<boolean>(false);
   const [adjNote, setAdjNote] = useState<string>("");
   const [balanceModalSubmitting, setBalanceModalSubmitting] = useState<boolean>(false);
 
@@ -77,6 +81,9 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
   const [clearProofs, setClearProofs] = useState(true);
   const [clearUserHistorySubmitting, setClearUserHistorySubmitting] = useState(false);
 
+  const [sortBy, setSortBy] = useState("created_at");
+  const [sortOrder, setSortOrder] = useState("desc");
+
   const loadUsers = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -86,6 +93,8 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
         status: statusFilter,
         verified: verifiedFilter,
         deposited: depositedFilter,
+        sortBy,
+        sortOrder,
         page,
         pageSize: 12,
       });
@@ -95,7 +104,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, verifiedFilter, depositedFilter, page]);
+  }, [search, statusFilter, verifiedFilter, depositedFilter, sortBy, sortOrder, page]);
 
   useEffect(() => {
     void loadUsers();
@@ -114,6 +123,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
     setBonusDeltaAmount("");
     setBonusSetAmount(String(u.bonus_balance));
     setMarkDeposited(u.has_deposited);
+    setMarkVerified(u.phone_verified);
     setAdjNote("");
     setError(null);
     setActionMsg(null);
@@ -191,6 +201,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
     try {
       const payload: Parameters<typeof updateAdminUser>[1] = {
         mark_deposited: markDeposited,
+        phone_verified: markVerified,
         adjustment_note: adjNote.trim() || undefined,
       };
 
@@ -227,6 +238,7 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                 balance: finalBal,
                 bonus_balance: finalBon,
                 has_deposited: markDeposited,
+                phone_verified: markVerified,
               }
             : null,
         );
@@ -240,6 +252,36 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
       setError(err instanceof Error ? err.message : "Failed to update player balance.");
     } finally {
       setBalanceModalSubmitting(false);
+    }
+  };
+
+  const handleToggleVerification = async (
+    targetUser: AdminUserRecord,
+    nextVerified: boolean,
+  ) => {
+    if (!canWrite) return;
+    setMutatingId(targetUser.telegram_id);
+    setError(null);
+    setActionMsg(null);
+    try {
+      await setAdminUserVerification(targetUser.telegram_id, nextVerified);
+      await loadUsers();
+      if (selectedUser?.telegram_id === targetUser.telegram_id) {
+        setSelectedUser((prev) =>
+          prev ? { ...prev, phone_verified: nextVerified } : null,
+        );
+      }
+      setActionMsg(
+        `Player ${targetUser.username} (ID: ${targetUser.referral_id}) is now ${nextVerified ? "Verified" : "Unverified"}.`,
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to update verification status.",
+      );
+    } finally {
+      setMutatingId(null);
     }
   };
 
@@ -405,6 +447,33 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
           <option value="yes">Deposited</option>
           <option value="no">Bonus Only</option>
         </select>
+
+        <select
+          value={sortBy}
+          onChange={(e) => {
+            setSortBy(e.target.value);
+            setPage(1);
+          }}
+          className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0A1628]"
+        >
+          <option value="created_at">Sort: Newest</option>
+          <option value="total_deposit">Sort: Highest Deposit Amount</option>
+          <option value="balance">Sort: Highest Total Balance</option>
+          <option value="games_won">Sort: Most Won Games</option>
+          <option value="referrals_count">Sort: Most Referrals</option>
+        </select>
+
+        <select
+          value={sortOrder}
+          onChange={(e) => {
+            setSortOrder(e.target.value);
+            setPage(1);
+          }}
+          className="h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0A1628]"
+        >
+          <option value="desc">Descending</option>
+          <option value="asc">Ascending</option>
+        </select>
       </div>
 
       {error && (
@@ -462,10 +531,15 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                             {u.username.charAt(0).toUpperCase()}
                           </div>
                           <div>
-                            <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
                               <span>{u.username}</span>
                               {u.has_deposited && (
-                                <span className="inline-block w-2 h-2 rounded-full bg-emerald-500" title="Deposited player" />
+                                <span
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                                  title="Deposited player"
+                                >
+                                  Deposited
+                                </span>
                               )}
                             </div>
                             <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -531,6 +605,31 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                             <Wallet className="w-3.5 h-3.5" />
                             <span>Balance</span>
                           </button>
+
+                          {/* 🛡️ Verify / Unverify Toggle Button */}
+                          {u.phone_verified ? (
+                            <button
+                              type="button"
+                              disabled={!canWrite || isMutatingThis}
+                              onClick={() => void handleToggleVerification(u, false)}
+                              className="px-2 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                              title="Mark player as unverified"
+                            >
+                              <ShieldAlert className="w-3.5 h-3.5" />
+                              <span>Unverify</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!canWrite || isMutatingThis}
+                              onClick={() => void handleToggleVerification(u, true)}
+                              className="px-2 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                              title="Verify player account"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>Verify</span>
+                            </button>
+                          )}
 
                           {/* 🚫 Ban / Unban Toggle Button */}
                           {isSuspended ? (
@@ -941,6 +1040,16 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                   />
                   <span>Mark player account as deposited (<code className="text-[10px] font-mono">has_deposited: true</code>)</span>
                 </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={markVerified}
+                    onChange={(e) => setMarkVerified(e.target.checked)}
+                    className="rounded border-slate-400 text-sky-600"
+                  />
+                  <span>Mark player account as verified (<code className="text-[10px] font-mono">phone_verified: true</code>)</span>
+                </label>
               </div>
 
               {/* Notice Banner */}
@@ -968,7 +1077,8 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                   balanceModalSubmitting ||
                   (!balancePreview?.hasChanged &&
                     !bonusPreview?.hasChanged &&
-                    markDeposited === balanceModalUser.has_deposited)
+                    markDeposited === balanceModalUser.has_deposited &&
+                    markVerified === balanceModalUser.phone_verified)
                 }
                 onClick={handleApplyBalance}
                 className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer shadow-sm"
@@ -1191,9 +1301,15 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Phone Status</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Phone & Verification</div>
                   <div className="font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                     {selectedUser.phone || "Not linked"}
+                  </div>
+                  <div className="mt-1">
+                    <StatusLabel
+                      tone={selectedUser.phone_verified ? "success" : "warning"}
+                      label={selectedUser.phone_verified ? "Verified" : "Unverified"}
+                    />
                   </div>
                 </div>
                 <div>
@@ -1239,6 +1355,29 @@ const AdminUsersPage: React.FC<AdminUsersPageProps> = ({ admin }) => {
                       <Wallet className="w-4 h-4" />
                       Direct Edit Player Balance (+/- ETB or Set)
                     </button>
+
+                    {/* Verify / Unverify Toggle */}
+                    {selectedUser.phone_verified ? (
+                      <button
+                        type="button"
+                        disabled={mutatingId === selectedUser.telegram_id}
+                        onClick={() => void handleToggleVerification(selectedUser, false)}
+                        className="w-full py-2.5 px-4 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        <ShieldAlert className="w-4 h-4" />
+                        Unverify Player Account
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={mutatingId === selectedUser.telegram_id}
+                        onClick={() => void handleToggleVerification(selectedUser, true)}
+                        className="w-full py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        Verify Player Account
+                      </button>
+                    )}
 
                     {/* Ban / Unban Toggle */}
                     {selectedUser.account_status === "suspended" ? (

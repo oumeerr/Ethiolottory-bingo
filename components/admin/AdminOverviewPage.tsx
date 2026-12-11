@@ -6,6 +6,7 @@ import {
   Gamepad2,
   Wallet,
   ShieldCheck,
+  ShieldAlert,
   ArrowDownCircle,
   ArrowUpCircle,
   Check,
@@ -14,6 +15,7 @@ import {
 import {
   fetchAdminOverview,
   reconcileAdminTransaction,
+  setAdminUserVerification,
 } from "../../services/adminApi";
 import type {
   AdminOverviewResponse,
@@ -25,17 +27,21 @@ import { AdminBarChart, StatusLabel } from "./AdminCharts";
 interface AdminOverviewPageProps {
   onNavigate: (page: AdminPageId) => void;
   canReconcile?: boolean;
+  canVerifyUsers?: boolean;
 }
 
 const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
   onNavigate,
   canReconcile = false,
+  canVerifyUsers,
 }) => {
+  const allowVerify = canVerifyUsers ?? canReconcile;
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [approvalBanner, setApprovalBanner] = useState<string | null>(null);
   const [busyTxId, setBusyTxId] = useState<string | null>(null);
+  const [verifyingUserId, setVerifyingUserId] = useState<number | null>(null);
 
   const loadOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -90,6 +96,29 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
       setError(err instanceof Error ? err.message : "Failed to update request.");
     } finally {
       setBusyTxId(null);
+    }
+  };
+
+  const handleTogglePlayerVerification = async (
+    tx: AdminTransactionRecord,
+    nextVerified: boolean,
+  ) => {
+    if (!allowVerify || verifyingUserId !== null) return;
+    setVerifyingUserId(tx.user_id);
+    setError(null);
+    setApprovalBanner(null);
+    try {
+      await setAdminUserVerification(tx.user_id, nextVerified);
+      setApprovalBanner(
+        `Player ${tx.username || `ID ${tx.user_id}`} marked as ${nextVerified ? "Verified" : "Unverified"}.`,
+      );
+      await loadOverview(true);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update verification status.",
+      );
+    } finally {
+      setVerifyingUserId(null);
     }
   };
 
@@ -331,6 +360,25 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
                         <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
                           ID: {tx.user_id}
                         </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${
+                            tx.user_phone_verified
+                              ? "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
+                              : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                          }`}
+                        >
+                          {tx.user_phone_verified ? (
+                            <ShieldCheck className="w-3 h-3" />
+                          ) : (
+                            <ShieldAlert className="w-3 h-3" />
+                          )}
+                          <span>{tx.user_phone_verified ? "Verified" : "Unverified"}</span>
+                        </span>
+                        {tx.user_has_deposited && (
+                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                            Deposited
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span>{tx.payment_provider || "Telebirr"}</span>
@@ -367,32 +415,61 @@ const AdminOverviewPage: React.FC<AdminOverviewPageProps> = ({
                       </div>
                     </div>
 
-                    {canReconcile ? (
-                      <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {allowVerify && (
                         <button
                           type="button"
-                          disabled={Boolean(busyTxId)}
-                          onClick={() => void handleQuickApproval(tx, "completed")}
-                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          disabled={verifyingUserId === tx.user_id}
+                          onClick={() =>
+                            void handleTogglePlayerVerification(tx, !tx.user_phone_verified)
+                          }
+                          className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
+                            tx.user_phone_verified
+                              ? "border-amber-300 dark:border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                              : "border-sky-300 dark:border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
+                          }`}
+                          title={
+                            tx.user_phone_verified
+                              ? "Unverify this player"
+                              : "Verify this player"
+                          }
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>{isBusy ? "Syncing..." : "Approve"}</span>
+                          {tx.user_phone_verified ? (
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                          )}
+                          <span>{tx.user_phone_verified ? "Unverify" : "Verify"}</span>
                         </button>
-                        <button
-                          type="button"
-                          disabled={Boolean(busyTxId)}
-                          onClick={() => void handleQuickApproval(tx, "failed")}
-                          className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          <span>Reject</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <span className="text-xs text-slate-400 dark:text-slate-500">
-                        Read-only
-                      </span>
-                    )}
+                      )}
+
+                      {canReconcile ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={Boolean(busyTxId)}
+                            onClick={() => void handleQuickApproval(tx, "completed")}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>{isBusy ? "Syncing..." : "Approve"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(busyTxId)}
+                            onClick={() => void handleQuickApproval(tx, "failed")}
+                            className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-400 dark:text-slate-500">
+                          Read-only
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               );

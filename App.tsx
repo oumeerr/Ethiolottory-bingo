@@ -10,7 +10,7 @@ import {
   PaymentProofItem,
 } from "./types";
 import { createTranslator, LANGUAGE_META } from "./services/i18n";
-import { isAuthorizedAdminOrOwner, type WithdrawalWindowInfo } from "./config";
+import { APP_CONFIG, isAuthorizedAdminOrOwner, type WithdrawalWindowInfo } from "./config";
 import { supabase } from "./services/supabaseClient";
 import { getUserReferralId } from "./lib/utils";
 import { safeReadJson } from "./lib/safeJson";
@@ -91,7 +91,7 @@ const PlayerApp: React.FC = () => {
       username: "Guest_Player",
       mobile: "",
       phone: "",
-      balance: 25,
+      balance: APP_CONFIG.BONUS.NEW_USER_ETB,
       bonus_balance: 0,
       games_played: 0,
       games_won: 0,
@@ -124,7 +124,6 @@ const PlayerApp: React.FC = () => {
   const [pullDistance, setPullDistance] = useState(0);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const touchStartYRef = useRef<number | null>(null);
-  const notifFiredInSyncRef = useRef(false);
 
   const syncBaselineReadyRef = useRef(false);
   const prevTxStatusMapRef = useRef<Map<string, string>>(new Map());
@@ -139,7 +138,6 @@ const PlayerApp: React.FC = () => {
 
   const showLiveNotification = useCallback(
     (type: "success" | "warning" | "error", text: string) => {
-      notifFiredInSyncRef.current = true;
       setLiveNotif({ id: `${Date.now()}`, type, text });
     },
     [],
@@ -170,7 +168,7 @@ const PlayerApp: React.FC = () => {
           mobile: "",
           phone: "",
           email: undefined,
-          balance: 25,
+          balance: APP_CONFIG.BONUS.NEW_USER_ETB,
           bonus_balance: 0,
           games_played: 0,
           games_won: 0,
@@ -219,7 +217,6 @@ const PlayerApp: React.FC = () => {
           const prevSnap = prevProfileSnapshotRef.current;
 
           // Detect transaction status transitions (e.g., pending deposit -> completed/failed)
-          let txNotifiedBalance = false;
           for (const tx of incomingTxs) {
             const oldStatus = prevTxStatusMapRef.current.get(tx.id);
             if (oldStatus && oldStatus !== tx.status) {
@@ -228,7 +225,6 @@ const PlayerApp: React.FC = () => {
                   "success",
                   tr("depositConfirmedNotif", { amount: tx.amount.toLocaleString() }),
                 );
-                txNotifiedBalance = true;
               } else if (tx.type === "deposit" && tx.status === "failed") {
                 showLiveNotification(
                   "error",
@@ -250,7 +246,6 @@ const PlayerApp: React.FC = () => {
                   "warning",
                   tr("withdrawalRefundedNotif", { amount: tx.amount.toLocaleString() }),
                 );
-                txNotifiedBalance = true;
               } else if (tx.type === "transfer" && tx.status === "completed") {
                 showLiveNotification(
                   "success",
@@ -261,7 +256,6 @@ const PlayerApp: React.FC = () => {
                   "warning",
                   tr("transferRefundedNotif", { amount: tx.amount.toLocaleString() }),
                 );
-                txNotifiedBalance = true;
               }
             }
           }
@@ -275,7 +269,6 @@ const PlayerApp: React.FC = () => {
                   "success",
                   tr("proofApprovedNotif", { ref: proof.ref_id }),
                 );
-                txNotifiedBalance = true;
               } else if (proof.status === "rejected") {
                 showLiveNotification(
                   "error",
@@ -283,21 +276,6 @@ const PlayerApp: React.FC = () => {
                 );
               }
             }
-          }
-
-          // Direct balance sync notification (from admin edit or game winnings)
-          if (!txNotifiedBalance && Math.abs(nextBal - prevSnap.balance) >= 0.01) {
-            showLiveNotification(
-              nextBal > prevSnap.balance ? "success" : "warning",
-              tr("balanceUpdatedNotif", { balance: nextBal.toLocaleString() }),
-            );
-          }
-
-          if (Math.abs(nextBon - prevSnap.bonus_balance) >= 0.01) {
-            showLiveNotification(
-              "success",
-              tr("bonusUpdatedNotif", { bonus: nextBon.toLocaleString() }),
-            );
           }
 
           if (!prevSnap.phone_verified && nextVerified) {
@@ -521,6 +499,13 @@ const PlayerApp: React.FC = () => {
         if (effectiveUserId) {
           params.set("userId", String(effectiveUserId));
         }
+        if (user.id) {
+          params.set("altUserId", String(user.id));
+        }
+        const rawPhone = user.phone || user.mobile;
+        if (rawPhone) {
+          params.set("phone", rawPhone);
+        }
         const res = await fetch(`/api/game/state?${params.toString()}`, {
           signal: controller.signal,
         });
@@ -630,7 +615,7 @@ const PlayerApp: React.FC = () => {
       clearInterval(interval);
       activeController?.abort();
     };
-  }, [isAuthenticated, joinedMatch, isGameActive, user.telegram_id, user.id]);
+  }, [isAuthenticated, joinedMatch, isGameActive, user.telegram_id, user.id, user.phone, user.mobile]);
 
   const t = createTranslator(lang);
 
@@ -643,7 +628,6 @@ const PlayerApp: React.FC = () => {
   const handleManualRefresh = useCallback(async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
-    notifFiredInSyncRef.current = false;
     try {
       const params = new URLSearchParams();
       if (joinedMatch?.roundNumber) {
@@ -685,10 +669,6 @@ const PlayerApp: React.FC = () => {
           }));
         }
       }
-
-      if (!notifFiredInSyncRef.current) {
-        showLiveNotification("success", createTranslator(lang)("refreshedSuccess"));
-      }
     } finally {
       setIsRefreshing(false);
       setPullDistance(0);
@@ -699,8 +679,6 @@ const PlayerApp: React.FC = () => {
     user.telegram_id,
     user.id,
     syncPlayerData,
-    lang,
-    showLiveNotification,
   ]);
 
   if (isLoading) {
@@ -783,7 +761,7 @@ const PlayerApp: React.FC = () => {
                 mobile: cleanPhone,
                 phone: cleanPhone,
                 email: data?.email || undefined,
-                balance: data?.balance ?? 25,
+                balance: data?.balance ?? APP_CONFIG.BONUS.NEW_USER_ETB,
                 bonus_balance: data?.bonus_balance ?? 0,
                 games_played: data?.games_played ?? 0,
                 has_deposited: data?.has_deposited ?? false,
@@ -852,6 +830,9 @@ const PlayerApp: React.FC = () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: user.telegram_id || user.id,
+          altUserId: user.id,
+          phone: user.phone || user.mobile,
+          email: user.email,
           username: user.username,
           cardIds,
           betAmount: currentBet,
@@ -1107,7 +1088,7 @@ const PlayerApp: React.FC = () => {
                       mobile: "",
                       phone: "",
                       email: undefined,
-                      balance: 25,
+                      balance: APP_CONFIG.BONUS.NEW_USER_ETB,
                       bonus_balance: 0,
                       games_played: 0,
                       games_won: 0,
@@ -1354,7 +1335,7 @@ const PlayerApp: React.FC = () => {
               mobile: "",
               phone: "",
               email: undefined,
-              balance: 25,
+              balance: APP_CONFIG.BONUS.NEW_USER_ETB,
               bonus_balance: 0,
               games_played: 0,
               games_won: 0,

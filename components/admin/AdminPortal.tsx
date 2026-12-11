@@ -298,6 +298,9 @@ const AdminPortalContent: React.FC = () => {
             <AdminOverviewPage
               onNavigate={setActivePage}
               canReconcile={hasPermission("transactions:reconcile")}
+              canVerifyUsers={
+                hasPermission("users:write") || hasPermission("transactions:reconcile")
+              }
             />
           )}
           {resolvedPage === "users" && <AdminUsersPage admin={admin} />}
@@ -305,6 +308,9 @@ const AdminPortalContent: React.FC = () => {
           {resolvedPage === "transactions" && (
             <AdminTransactionsPage
               canReconcile={hasPermission("transactions:reconcile")}
+              canVerifyUsers={
+                hasPermission("users:write") || hasPermission("transactions:reconcile")
+              }
             />
           )}
           {resolvedPage === "reports" && <AdminReportsPage />}

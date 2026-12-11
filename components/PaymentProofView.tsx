@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { User, Language, PaymentProofItem } from "../types";
 import { createTranslator } from "../services/i18n";
 import { askCustomerAssistant } from "../services/geminiService";
+import { APP_CONFIG } from "../config";
 import { getUserReferralId } from "../lib/utils";
 import { safeReadJson } from "../lib/safeJson";
 import SupportChannels from "./SupportChannels";
@@ -69,9 +70,24 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({
 
   const handleUpload = async () => {
     if (!file || !refId.trim()) return;
-    setIsUploading(true);
     setUploadStatus(null);
     const parsedAmt = amount.trim() ? Number(amount) : 0;
+    if (
+      amount.trim() &&
+      (Number.isNaN(parsedAmt) ||
+        parsedAmt < APP_CONFIG.WALLET.MIN_DEPOSIT_ETB ||
+        parsedAmt > APP_CONFIG.WALLET.MAX_DEPOSIT_ETB)
+    ) {
+      setUploadStatus({
+        type: "error",
+        text: t("depositAmountRangeError", {
+          min: APP_CONFIG.WALLET.MIN_DEPOSIT_ETB,
+          max: APP_CONFIG.WALLET.MAX_DEPOSIT_ETB.toLocaleString(),
+        }),
+      });
+      return;
+    }
+    setIsUploading(true);
     try {
       const res = await fetch("/api/payment-proofs", {
         method: "POST",
@@ -231,10 +247,11 @@ const PaymentProofView: React.FC<PaymentProofViewProps> = ({
                 </label>
                 <input
                   type="number"
-                  min="0"
+                  min={APP_CONFIG.WALLET.MIN_DEPOSIT_ETB}
+                  max={APP_CONFIG.WALLET.MAX_DEPOSIT_ETB}
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
-                  placeholder="500"
+                  placeholder="100 - 5000"
                   className="w-full input-human"
                 />
               </div>

@@ -104,6 +104,7 @@ export interface AdminUserRecord {
   referrals_count: number;
   referrer_id?: number | null;
   phone_verified: boolean;
+  total_deposit: number;
   account_status: "active" | "suspended" | "flagged";
   created_at: string;
 }
@@ -198,6 +199,8 @@ export interface AdminTransactionRecord {
   user_id: number;
   username?: string;
   phone?: string;
+  user_phone_verified?: boolean;
+  user_has_deposited?: boolean;
   user_balance?: number;
   user_bonus_balance?: number;
   amount: number;
@@ -216,6 +219,8 @@ export interface AdminPaymentProofRecord {
   id: string;
   user_id: number;
   username: string;
+  user_phone_verified?: boolean;
+  user_has_deposited?: boolean;
   provider: string;
   ref_id: string;
   amount: number;
@@ -282,7 +287,9 @@ export interface AdminSettingsResponse {
     depositProviders: string[];
     payoutPhone: string;
     minDepositEtb: number;
+    maxDepositEtb?: number;
     minWithdrawalEtb: number;
+    maxWithdrawalEtb?: number;
     withdrawalHours: string;
     newUserBonusEtb: number;
     inviteBonusEtb: number;

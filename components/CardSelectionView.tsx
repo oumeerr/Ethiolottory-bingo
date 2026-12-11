@@ -56,57 +56,57 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
   }, [countdownEnd]);
 
   React.useEffect(() => {
-    if (stakedRound !== roundNumber) {
+    if (roundNumber > stakedRound) {
       setSelectedIds(new Set());
       setStakedRound(roundNumber);
     }
   }, [roundNumber, stakedRound]);
 
   React.useEffect(() => {
+    let active = true;
     const fetchStakes = async () => {
-      if (supabase) {
-        const { data } = await supabase.from("current_stakes").select("*");
-        if (data) {
-          const stakes: Record<number, string> = {};
-          data.forEach((s) => (stakes[s.card_id] = s.user_id.toString()));
-          setGlobalStakes(stakes);
-        }
-      } else {
-        try {
-          const res = await fetch("/api/stakes");
-          if (res.ok) {
-            const data = await safeReadJson<{
-              stakes?: Array<{ card_id: number; user_id: string | number }>;
-              roundNumber?: number;
-            }>(res);
-            if (Array.isArray(data.stakes)) {
-              const stakes: Record<number, string> = {};
-              const myIds = new Set<number>();
-              const effectiveId = String(user.telegram_id || user.id);
-              data.stakes.forEach((s: { card_id: number; user_id: string | number }) => {
-                stakes[s.card_id] = String(s.user_id);
-                if (String(s.user_id) === effectiveId) {
-                  myIds.add(s.card_id);
-                }
-              });
-              setGlobalStakes(stakes);
-              if (myIds.size > 0 && (!data.roundNumber || data.roundNumber === roundNumber)) {
-                setSelectedIds(myIds);
-              }
+      try {
+        const res = await fetch("/api/stakes");
+        if (!res.ok || !active) return;
+        const data = await safeReadJson<{
+          stakes?: Array<{ card_id: number; user_id: string | number; bet_amount?: number; betAmount?: number }>;
+          roundNumber?: number;
+        }>(res);
+        if (!active || !Array.isArray(data.stakes)) return;
+
+        const stakes: Record<number, string> = {};
+        const myIds = new Set<number>();
+        const effectiveId = String(user.telegram_id || user.id);
+        data.stakes.forEach((s: { card_id: number; user_id: string | number; bet_amount?: number; betAmount?: number }) => {
+          const stakeBet = Number(s.bet_amount ?? s.betAmount ?? 50);
+          if (stakeBet === Number(betAmount)) {
+            stakes[s.card_id] = String(s.user_id);
+            if (String(s.user_id) === effectiveId) {
+              myIds.add(Number(s.card_id));
             }
           }
-        } catch {
-          // Silent retry on next poll tick
+        });
+        setGlobalStakes(stakes);
+        if (myIds.size > 0 && (!data.roundNumber || data.roundNumber === roundNumber)) {
+          setSelectedIds(myIds);
+        } else if (data.roundNumber && data.roundNumber !== stakedRound) {
+          setSelectedIds(myIds);
+          setStakedRound(data.roundNumber);
         }
+      } catch {
+        // Silent retry on next poll tick
       }
     };
-    fetchStakes();
+    void fetchStakes();
 
-    const pollInterval = !supabase ? setInterval(fetchStakes, 2000) : null;
+    const pollInterval = window.setInterval(() => {
+      void fetchStakes();
+    }, 2500);
 
     if (!supabase) {
       return () => {
-        if (pollInterval) clearInterval(pollInterval);
+        active = false;
+        window.clearInterval(pollInterval);
       };
     }
 
@@ -116,28 +116,18 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "current_stakes" },
-        (payload) => {
-          if (payload.eventType === "INSERT") {
-            setGlobalStakes((prev) => ({
-              ...prev,
-              [payload.new.card_id]: payload.new.user_id.toString(),
-            }));
-          } else if (payload.eventType === "DELETE") {
-            setGlobalStakes((prev) => {
-              const next = { ...prev };
-              delete next[payload.old.card_id];
-              return next;
-            });
-          }
+        () => {
+          void fetchStakes();
         },
       )
       .subscribe();
 
     return () => {
-      if (pollInterval) clearInterval(pollInterval);
+      active = false;
+      window.clearInterval(pollInterval);
       client.removeChannel(channel);
     };
-  }, [roundNumber, user.telegram_id, user.id]);
+  }, [roundNumber, stakedRound, user.telegram_id, user.id]);
 
   const stakeCard = async (id: number) => {
     if (selectedIds.has(id)) return;
@@ -176,6 +166,9 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
         body: JSON.stringify({
           cardId: id,
           userId: user.telegram_id || user.id,
+          altUserId: user.id,
+          phone: user.phone || user.mobile,
+          email: user.email,
           username: user.username,
           betAmount,
           mode,
@@ -185,7 +178,7 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
         }),
       });
 
-      const data = await safeReadJson<{ error?: string; roundNumber?: number }>(res);
+      const data = await safeReadJson<{ error?: string; roundNumber?: number; userId?: number }>(res);
       if (!res.ok) {
         throw new Error(data.error || "Stake failed");
       }
@@ -198,10 +191,11 @@ const CardSelectionView: React.FC<CardSelectionViewProps> = ({
       setSelectedIds(newSet);
       setGlobalStakes((prev) => ({
         ...prev,
-        [id]: String(user.telegram_id || user.id),
+        [id]: String(data.userId || user.telegram_id || user.id),
       }));
       setUser((prev: User) => ({
         ...prev,
+        telegram_id: prev.telegram_id || data.userId,
         balance: newMain,
         bonus_balance: newBonus,
         games_played: (user.games_played || 0) + 1,

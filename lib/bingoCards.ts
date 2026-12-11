@@ -58,13 +58,47 @@ export const generateMiniCard = (id: number): number[][] => {
   return card;
 };
 
+/**
+ * Cryptographically secure uniform random integer in [0, maxExclusive).
+ * Uses rejection sampling on globalThis.crypto.getRandomValues (supported in
+ * Node.js 19+ and all modern browsers) to eliminate modulo bias.
+ */
+export const secureRandomInt = (maxExclusive: number): number => {
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 0) {
+    throw new Error(`Invalid maxExclusive: ${maxExclusive}`);
+  }
+  if (maxExclusive === 1) return 0;
+
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== "function") {
+    throw new Error("Cryptographically secure RNG (crypto.getRandomValues) is unavailable");
+  }
+
+  const range = 0x1_0000_0000; // 2^32
+  const limit = range - (range % maxExclusive);
+  const buf = new Uint32Array(1);
+  let value = 0;
+  do {
+    cryptoObj.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= limit);
+
+  return value % maxExclusive;
+};
+
 export const shuffleList = <T>(items: T[]): T[] => {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = secureRandomInt(i + 1);
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+};
+
+export const pickRandomItem = <T>(items: T[]): T | null => {
+  if (items.length === 0) return null;
+  if (items.length === 1) return items[0];
+  return items[secureRandomInt(items.length)];
 };
 
 export const getCardWinningLines = (
@@ -108,147 +142,107 @@ export const getCardWinningLines = (
   return lines.filter((line) => line.length > 0);
 };
 
-const computeBlockingSet = (
-  linesToBlock: number[][],
-  forbiddenNumbers: Set<number>,
-): { blockers: Set<number>; unblockedCount: number } => {
-  let remaining: number[][] = [];
-  let unblockedCount = 0;
-
-  for (const line of linesToBlock) {
-    const available = line.filter((n) => !forbiddenNumbers.has(n));
-    if (available.length === 0) {
-      unblockedCount += 1;
-    } else {
-      remaining.push(available);
-    }
-  }
-
-  const blockers = new Set<number>();
-  while (remaining.length > 0) {
-    const freq = new Map<number, number>();
-    for (const line of remaining) {
-      for (const n of line) {
-        freq.set(n, (freq.get(n) || 0) + 1);
-      }
-    }
-
-    let bestNum = remaining[0][0];
-    let bestCount = -1;
-    for (const [num, count] of freq.entries()) {
-      if (count > bestCount) {
-        bestCount = count;
-        bestNum = num;
-      }
-    }
-
-    blockers.add(bestNum);
-    remaining = remaining.filter((line) => !line.includes(bestNum));
-  }
-
-  return { blockers, unblockedCount };
+/**
+ * Generates a 100% unbiased, cryptographically secure random draw sequence
+ * of all numbers in the Bingo pool (1..75 for classic, 1..30 for mini).
+ * Every card and every player (regular or admin) faces the exact same draw.
+ */
+export const buildFairDrawOrder = (mode: "classic" | "mini"): number[] => {
+  const poolSize = mode === "mini" ? 30 : 75;
+  const allNumbers = Array.from({ length: poolSize }, (_, i) => i + 1);
+  return shuffleList(allNumbers);
 };
 
-export interface ManagedDrawResult {
-  drawOrder: number[];
-  maxDrawCount: number;
-  hasAdmin: boolean;
+export const doesCardWinWithNumbers = (
+  cardId: number,
+  mode: "classic" | "mini",
+  calledNumbers: Iterable<number>,
+): { won: boolean; winningLine: number[] } => {
+  const calledSet = calledNumbers instanceof Set ? calledNumbers : new Set(calledNumbers);
+  const lines = getCardWinningLines(cardId, mode);
+  for (const line of lines) {
+    if (line.length > 0 && line.every((n) => calledSet.has(n))) {
+      return { won: true, winningLine: line };
+    }
+  }
+  return { won: false, winningLine: [] };
+};
+
+export const findCompletedCardsFromDrawn = (
+  cardIds: number[],
+  mode: "classic" | "mini",
+  drawnNumbers: Iterable<number>,
+): Array<{ cardId: number; winningLine: number[] }> => {
+  const calledSet = drawnNumbers instanceof Set ? drawnNumbers : new Set(drawnNumbers);
+  const uniqueCards = Array.from(new Set(cardIds.filter((id) => Number.isInteger(id) && id > 0)));
+  const matches: Array<{ cardId: number; winningLine: number[] }> = [];
+
+  for (const cardId of uniqueCards) {
+    const check = doesCardWinWithNumbers(cardId, mode, calledSet);
+    if (check.won) {
+      matches.push({ cardId, winningLine: check.winningLine });
+    }
+  }
+
+  return matches;
+};
+
+export interface FirstWinEvaluation {
+  firstWinIndex: number;
+  winningCardIds: number[];
+  winningLinesByCard: Record<number, number[]>;
 }
 
 /**
- * Generates a Bingo draw sequence where:
- * - If an authorized admin card is present, a winning line on the admin card is
- *   drawn within the opening balls while non-admin winning lines are blocked to the end.
- * - If only non-admin cards are present, at least one required number from every
- *   non-admin winning line is withheld beyond maxDrawCount so non-admin cards cannot win.
+ * Finds the earliest draw index at which at least one actively staked card
+ * completes a valid Bingo winning pattern.
+ * - If stakedCardIds is empty, returns firstWinIndex = -1 (no stakes = no winner).
+ * - Because drawOrder contains the complete pool (75 or 30), any non-empty
+ *   stakedCardIds is guaranteed to produce a valid winner before the sequence ends.
  */
-export const buildManagedDrawOrder = (
+export const findFirstWinningDrawIndex = (
+  stakedCardIds: number[],
   mode: "classic" | "mini",
-  adminCardIds: number[],
-  nonAdminCardIds: number[],
-): ManagedDrawResult => {
-  const poolSize = mode === "mini" ? 30 : 75;
-  const allNumbers = Array.from({ length: poolSize }, (_, i) => i + 1);
-
-  const uniqueAdminCards = Array.from(new Set(adminCardIds));
-  const uniqueNonAdminCards = Array.from(new Set(nonAdminCardIds));
-
-  const nonAdminLines = uniqueNonAdminCards.flatMap((id) =>
-    getCardWinningLines(id, mode),
+  drawOrder: number[],
+): FirstWinEvaluation => {
+  const uniqueStaked = Array.from(
+    new Set(stakedCardIds.filter((id) => Number.isInteger(id) && id > 0)),
   );
+  if (uniqueStaked.length === 0 || drawOrder.length === 0) {
+    return { firstWinIndex: -1, winningCardIds: [], winningLinesByCard: {} };
+  }
 
-  if (uniqueAdminCards.length > 0) {
-    const adminLines = shuffleList(
-      uniqueAdminCards.flatMap((id) => getCardWinningLines(id, mode)),
-    );
+  const linesByCard = new Map<number, number[][]>();
+  for (const cardId of uniqueStaked) {
+    linesByCard.set(cardId, getCardWinningLines(cardId, mode));
+  }
 
-    let chosenAdminLine: number[] = adminLines[0] || [];
-    let bestBlockers = new Set<number>();
-    let bestUnblocked = Number.POSITIVE_INFINITY;
-    let bestBlockerCount = Number.POSITIVE_INFINITY;
+  const calledSet = new Set<number>();
+  for (let i = 0; i < drawOrder.length; i++) {
+    calledSet.add(drawOrder[i]);
+    const winningCardIds: number[] = [];
+    const winningLinesByCard: Record<number, number[]> = {};
 
-    for (const candidate of adminLines) {
-      const candidateSet = new Set(candidate);
-      const { blockers, unblockedCount } = computeBlockingSet(
-        nonAdminLines,
-        candidateSet,
-      );
-      if (
-        unblockedCount < bestUnblocked ||
-        (unblockedCount === bestUnblocked && blockers.size < bestBlockerCount)
-      ) {
-        chosenAdminLine = candidate;
-        bestBlockers = blockers;
-        bestUnblocked = unblockedCount;
-        bestBlockerCount = blockers.size;
-        if (unblockedCount === 0 && blockers.size <= 15) {
+    for (const cardId of uniqueStaked) {
+      const lines = linesByCard.get(cardId) || [];
+      for (const line of lines) {
+        if (line.length > 0 && line.every((n) => calledSet.has(n))) {
+          winningCardIds.push(cardId);
+          winningLinesByCard[cardId] = line;
           break;
         }
       }
     }
 
-    const chosenSet = new Set(chosenAdminLine);
-    const neutralNumbers = shuffleList(
-      allNumbers.filter((n) => !chosenSet.has(n) && !bestBlockers.has(n)),
-    );
-    const openingDecoyCount = Math.min(2, neutralNumbers.length);
-    const openingDecoys = neutralNumbers.slice(0, openingDecoyCount);
-    const remainingNeutral = neutralNumbers.slice(openingDecoyCount);
-    const openingBatch = shuffleList([...chosenAdminLine, ...openingDecoys]);
-    const blockerTail = shuffleList(Array.from(bestBlockers));
-
-    const drawOrder = [...openingBatch, ...remainingNeutral, ...blockerTail];
-    return {
-      drawOrder,
-      maxDrawCount: Math.max(
-        openingBatch.length,
-        openingBatch.length + remainingNeutral.length,
-      ),
-      hasAdmin: true,
-    };
+    if (winningCardIds.length > 0) {
+      return {
+        firstWinIndex: i,
+        winningCardIds,
+        winningLinesByCard,
+      };
+    }
   }
 
-  if (uniqueNonAdminCards.length > 0) {
-    const { blockers } = computeBlockingSet(nonAdminLines, new Set());
-    const neutralNumbers = shuffleList(allNumbers.filter((n) => !blockers.has(n)));
-    const blockerTail = shuffleList(Array.from(blockers));
-    const drawOrder = [...neutralNumbers, ...blockerTail];
-    const maxDrawCount =
-      neutralNumbers.length > 0
-        ? neutralNumbers.length
-        : Math.max(1, Math.floor(poolSize * 0.4));
-
-    return {
-      drawOrder,
-      maxDrawCount,
-      hasAdmin: false,
-    };
-  }
-
-  const shuffled = shuffleList(allNumbers);
-  return {
-    drawOrder: shuffled,
-    maxDrawCount: shuffled.length,
-    hasAdmin: false,
-  };
+  return { firstWinIndex: -1, winningCardIds: [], winningLinesByCard: {} };
 };
+

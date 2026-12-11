@@ -141,8 +141,34 @@ const LeaderboardView: React.FC<LeaderboardViewProps> = ({ lang, onPlay }) => {
       }
 
       if (!mountedRef.current) return;
-      setRawPlayers(data.players || []);
-      setRecentHistory(data.recentHistory || []);
+      const isExcludedEntry = (tid?: number, name?: string) => {
+        const idNum = Number(tid);
+        const uname = String(name || "").trim().toLowerCase();
+        return (
+          idNum === 0 ||
+          idNum === 37719 ||
+          idNum === 91357 ||
+          idNum === 10001 ||
+          idNum === 48291 ||
+          uname === "sarp" ||
+          uname.includes("sarp") ||
+          uname === "house" ||
+          uname === "home" ||
+          uname.includes("house (") ||
+          uname === "admin" ||
+          uname === "demoplayer"
+        );
+      };
+      setRawPlayers(
+        (data.players || []).filter(
+          (p) => !isExcludedEntry(p.telegram_id, p.username),
+        ),
+      );
+      setRecentHistory(
+        (data.recentHistory || []).filter(
+          (g) => !isExcludedEntry(g.winner_id, g.winner_username),
+        ),
+      );
       setFetchError(null);
       if (data.syncedAt) {
         setLastSyncedAt(new Date(data.syncedAt).toLocaleTimeString());

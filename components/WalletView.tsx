@@ -306,7 +306,7 @@ const WalletView: React.FC<WalletViewProps> = ({
         amount: APP_CONFIG.BONUS.NEW_USER_ETB,
         status: "completed" as const,
         created_at: new Date().toISOString(),
-        metadata: { reason: "New User Welcome Bonus (25 ETB)" },
+        metadata: { reason: `New User Welcome Bonus (${APP_CONFIG.BONUS.NEW_USER_ETB} ETB)` },
       },
     ];
   }, [mergedTransactions]);
@@ -374,7 +374,18 @@ const WalletView: React.FC<WalletViewProps> = ({
     if (!val || isNaN(val)) return showWalletNotice("error", t("required"));
 
     if (type === "deposit") {
-      if (val < 30) return showWalletNotice("error", t("depositAmountMin"));
+      if (
+        val < APP_CONFIG.WALLET.MIN_DEPOSIT_ETB ||
+        val > APP_CONFIG.WALLET.MAX_DEPOSIT_ETB
+      ) {
+        return showWalletNotice(
+          "error",
+          t("depositAmountRangeError", {
+            min: APP_CONFIG.WALLET.MIN_DEPOSIT_ETB,
+            max: APP_CONFIG.WALLET.MAX_DEPOSIT_ETB.toLocaleString(),
+          }),
+        );
+      }
       if (!refId.trim()) return showWalletNotice("error", t("transactionId"));
     }
 
@@ -390,8 +401,17 @@ const WalletView: React.FC<WalletViewProps> = ({
               }),
         );
       }
-      if (val < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB)
-        return showWalletNotice("error", t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB }));
+      if (
+        val < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB ||
+        val > APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB
+      )
+        return showWalletNotice(
+          "error",
+          t("withdrawAmountRangeError", {
+            min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB,
+            max: APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB.toLocaleString(),
+          }),
+        );
       if (!accountNumber || !accountHolder)
         return showWalletNotice("error", t("required"));
       if (!user.has_deposited) {
@@ -886,7 +906,9 @@ const WalletView: React.FC<WalletViewProps> = ({
                 </label>
                 <input
                   type="number"
-                  placeholder="500"
+                  min={APP_CONFIG.WALLET.MIN_DEPOSIT_ETB}
+                  max={APP_CONFIG.WALLET.MAX_DEPOSIT_ETB}
+                  placeholder="100 - 5000"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   className="w-full input-human shadow-sm"
@@ -963,55 +985,37 @@ const WalletView: React.FC<WalletViewProps> = ({
               </p>
             </div>
 
-            {!isWithdrawActive() && (
-              <div className="p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-center space-y-1">
-                <div className="text-[11px] font-black uppercase tracking-wider text-red-400 flex items-center justify-center gap-1.5">
-                  <i className="fas fa-lock"></i>
-                  <span>{t("withdrawClosedButton")}</span>
-                </div>
-                <p className="text-[11px] text-red-300 font-semibold leading-snug">
-                  {withdrawalWindow.mode === "closed"
-                    ? t("withdrawClosedAlways")
-                    : t("withdrawWindowClosed", {
-                        closedStart: withdrawalWindow.closedStartLabel,
-                        closedEnd: withdrawalWindow.closedEndLabel,
-                      })}
-                </p>
-                <p className="text-[10px] text-red-400/80 font-mono">
-                  {withdrawalWindow.currentTimeLabel}
-                </p>
-              </div>
-            )}
-
             <div className="space-y-4">
               <div className="space-y-1.5">
                 <label className="text-[12px] font-bold text-hb-muted ml-1 uppercase tracking-tighter italic">
-                  {t("amountToWithdraw", { min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB })}
+                  {t("amountToWithdraw", {
+                    min: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB,
+                    max: APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB.toLocaleString(),
+                  })}
                 </label>
-                {!isWithdrawActive() ? (
-                  <div
-                    aria-disabled="true"
-                    className="w-full min-h-[54px] px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-[12px] font-bold flex items-center justify-between gap-2 cursor-not-allowed select-none"
-                  >
-                    <span className="leading-snug">
-                      {withdrawalWindow.mode === "closed"
-                        ? t("withdrawBoxClosedAlways")
-                        : t("withdrawBoxClosedSchedule", {
-                            closedStart: withdrawalWindow.closedStartLabel,
-                            closedEnd: withdrawalWindow.closedEndLabel,
-                          })}
-                    </span>
-                    <i className="fas fa-lock text-red-400 text-xs shrink-0"></i>
-                  </div>
-                ) : (
+                <div className="relative">
                   <input
                     type="number"
+                    min={APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB}
+                    max={APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB}
                     value={amount}
                     onChange={(e) => setAmount(e.target.value)}
-                    placeholder="0.00 ETB"
-                    className="w-full input-human shadow-sm"
+                    disabled={!isWithdrawActive()}
+                    placeholder={
+                      !isWithdrawActive()
+                        ? t("withdrawClosedButton")
+                        : `${APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB} - ${APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB.toLocaleString()}`
+                    }
+                    className={`w-full input-human shadow-sm ${
+                      !isWithdrawActive()
+                        ? "opacity-60 bg-red-500/5 border-red-500/30 cursor-not-allowed pr-10"
+                        : ""
+                    }`}
                   />
-                )}
+                  {!isWithdrawActive() && (
+                    <i className="fas fa-lock text-red-400 text-xs absolute right-4 top-1/2 -translate-y-1/2"></i>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-1.5">
@@ -1136,23 +1140,31 @@ const WalletView: React.FC<WalletViewProps> = ({
                   </div>
                 </div>
               </div>
-
-              {!isWithdrawActive() && (
-                <div className="mt-4 p-3 bg-red-500/10 border border-red-500/20 rounded-xl">
-                  <p className="text-[10px] text-red-500 font-bold text-center italic leading-tight">
-                    {withdrawalWindow.mode === "closed"
-                      ? t("withdrawClosedAlways")
-                      : t("withdrawWindowClosed", {
-                          closedStart: withdrawalWindow.closedStartLabel,
-                          closedEnd: withdrawalWindow.closedEndLabel,
-                        })}
-                  </p>
-                </div>
-              )}
             </div>
 
             {renderHistory(withdrawHistory, "withdraw")}
           </div>
+
+          <p
+            className={`text-[9px] leading-tight text-center font-medium px-2 flex items-center justify-center gap-1.5 ${
+              !isWithdrawActive() ? "text-red-400/90" : "text-hb-muted/70"
+            }`}
+          >
+            <i className="fas fa-lock text-[8px]"></i>
+            <span>
+              {!isWithdrawActive()
+                ? withdrawalWindow.mode === "closed"
+                  ? t("withdrawClosedAlways")
+                  : t("withdrawWindowClosed", {
+                      closedStart: withdrawalWindow.closedStartLabel,
+                      closedEnd: withdrawalWindow.closedEndLabel,
+                    })
+                : t("withdrawCloseTimeNote", {
+                    closedStart: withdrawalWindow.closedStartLabel,
+                    closedEnd: withdrawalWindow.closedEndLabel,
+                  })}
+            </span>
+          </p>
         </div>
       )}
 

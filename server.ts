@@ -2,8 +2,6 @@ import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import crypto from "crypto";
-import fs from "fs";
-import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createClient } from "@supabase/supabase-js";
@@ -21,9 +19,13 @@ import {
   getWithdrawalWindowInfo,
   isAuthorizedAdminOrOwner,
   isAuthorizedAdminPhone,
-  setWithdrawalScheduleConfig,
 } from "./config.ts";
-import { buildManagedDrawOrder } from "./lib/bingoCards.ts";
+import {
+  buildFairDrawOrder,
+  findCompletedCardsFromDrawn,
+  findFirstWinningDrawIndex,
+  pickRandomItem,
+} from "./lib/bingoCards.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +86,7 @@ interface LocalProfile {
 interface LocalStake {
   card_id: number;
   user_id: number;
+  bet_amount: number;
   staked_at: string;
 }
 
@@ -155,7 +158,7 @@ const localProfiles: LocalProfile[] = [
     phone: "+251911223344",
     password: "password123",
     balance: 250,
-    bonus_balance: 25,
+    bonus_balance: APP_CONFIG.BONUS.NEW_USER_ETB,
     games_played: 0,
     games_won: 0,
     games_won_after_deposit: 0,
@@ -258,17 +261,32 @@ interface LobbyPlayer {
   betAmount: number;
   mode: "classic" | "mini";
   joinedAt: string;
-  isAdminWinner?: boolean;
+}
+
+interface ModeRoundState {
+  mode: "classic" | "mini";
+  status: "playing" | "finished";
+  drawOrder: number[];
+  firstWinIndex: number;
+  eligibleFirstWinners: number[];
+  winningLinesByCard: Record<number, number[]>;
+  playerCount: number;
+  totalStakePool: number;
+  winnerId: number | null;
+  winner: string | null;
+  winningCardIds: number[];
+  prizeAmount: number;
+  finishedAt: number | null;
+  finishedBallCount: number | null;
+  payoutRecorded: boolean;
 }
 
 interface ActiveRound {
   roundNumber: number;
   status: "playing" | "finished";
   startedAt: number;
-  classicDrawOrder: number[];
-  classicMaxDrawCount: number;
-  miniDrawOrder: number[];
-  miniMaxDrawCount: number;
+  classic: ModeRoundState;
+  mini: ModeRoundState;
   players: LobbyPlayer[];
   totalStakePool: number;
   winnerId: number | null;
@@ -282,14 +300,164 @@ let lobbyCountdownEnd = Date.now() + ROUND_DURATION_MS;
 const lobbyPlayers = new Map<number, LobbyPlayer>();
 const activeRounds = new Map<number, ActiveRound>();
 
+const EXCLUDED_LEADERBOARD_IDS = new Set<number>([
+  0,
+  37719,
+  91357,
+  10001,
+  48291,
+]);
+
+const isExcludedFromPublicLeaderboard = (profile: {
+  telegram_id?: unknown;
+  username?: unknown;
+  email?: unknown;
+  phone?: unknown;
+  is_admin?: unknown;
+}): boolean => {
+  const tid = Number(profile.telegram_id);
+  if (!Number.isFinite(tid) || EXCLUDED_LEADERBOARD_IDS.has(tid)) {
+    return true;
+  }
+  if (Boolean(profile.is_admin)) {
+    return true;
+  }
+  const email = typeof profile.email === "string" ? profile.email : "";
+  const phone = typeof profile.phone === "string" ? profile.phone : "";
+  if (isAuthorizedAdminOrOwner(email, phone)) {
+    return true;
+  }
+  const uname = String(profile.username ?? "").trim().toLowerCase();
+  if (
+    !uname ||
+    uname === "sarp" ||
+    uname.includes("sarp") ||
+    uname === "house" ||
+    uname === "home" ||
+    uname.includes("house (") ||
+    uname === "admin" ||
+    uname.startsWith("admin_") ||
+    uname.endsWith("_admin") ||
+    uname === "demoplayer" ||
+    uname === "system"
+  ) {
+    return true;
+  }
+  return false;
+};
+
+const DISQUALIFIED_SARP_AND_HOUSE_IDS = new Set<number>([0, 91357]);
+
+/**
+ * Disqualifies only house/bot/sarp accounts (91357 / "sarp", "house", "home", "system")
+ * from staking cards or winning rounds. Regular players AND Admin accounts are both
+ * permitted and treated 100% identically in the CSPRNG winner pool.
+ */
+const isDisqualifiedSarpOrHouse = (account: {
+  userId?: unknown;
+  telegram_id?: unknown;
+  username?: unknown;
+}): boolean => {
+  const uid = Number(account.userId ?? account.telegram_id);
+  if (!Number.isFinite(uid) || uid <= 0 || DISQUALIFIED_SARP_AND_HOUSE_IDS.has(uid)) {
+    return true;
+  }
+  const uname = String(account.username ?? "").trim().toLowerCase();
+  return (
+    uname === "sarp" ||
+    uname.includes("sarp") ||
+    uname === "house" ||
+    uname === "home" ||
+    uname.includes("house (") ||
+    uname === "system"
+  );
+};
+
+let pendingClearStakes: Promise<void> = Promise.resolve();
+let lastClearedEmptyRound = 0;
+
 const clearLobbyStakes = async () => {
   localStakes = [];
-  if (supabase) {
+  if (!supabase) return;
+  const run = pendingClearStakes.then(async () => {
     try {
-      await supabase.from("current_stakes").delete().neq("card_id", 999999);
+      await supabase!.from("current_stakes").delete().neq("card_id", 999999);
     } catch (err) {
       console.error("Failed to clear Supabase current_stakes on round rollover:", err);
     }
+  });
+  pendingClearStakes = run.catch(() => {});
+  await run;
+};
+
+const createModeRoundState = (
+  mode: "classic" | "mini",
+  modePlayers: LobbyPlayer[],
+): ModeRoundState => {
+  const eligiblePlayers = modePlayers.filter((p) => !isDisqualifiedSarpOrHouse(p));
+  const stakedCards = eligiblePlayers.flatMap((p) => p.cardIds);
+  const drawOrder = buildFairDrawOrder(mode);
+  const totalStakePool = eligiblePlayers.reduce(
+    (sum, p) => sum + p.cardIds.length * p.betAmount,
+    0,
+  );
+
+  // Staked Cards Only (No Stakes = No Winner)
+  if (stakedCards.length === 0) {
+    return {
+      mode,
+      status: "finished",
+      drawOrder,
+      firstWinIndex: -1,
+      eligibleFirstWinners: [],
+      winningLinesByCard: {},
+      playerCount: 0,
+      totalStakePool: 0,
+      winnerId: null,
+      winner: null,
+      winningCardIds: [],
+      prizeAmount: 0,
+      finishedAt: null,
+      finishedBallCount: 0,
+      payoutRecorded: true,
+    };
+  }
+
+  const evaluation = findFirstWinningDrawIndex(stakedCards, mode, drawOrder);
+  return {
+    mode,
+    status: "playing",
+    drawOrder,
+    firstWinIndex: evaluation.firstWinIndex,
+    eligibleFirstWinners: evaluation.winningCardIds,
+    winningLinesByCard: evaluation.winningLinesByCard,
+    playerCount: eligiblePlayers.length,
+    totalStakePool,
+    winnerId: null,
+    winner: null,
+    winningCardIds: [],
+    prizeAmount: 0,
+    finishedAt: null,
+    finishedBallCount: null,
+    payoutRecorded: false,
+  };
+};
+
+const syncActiveRoundSummary = (round: ActiveRound) => {
+  const classicActive = round.classic.playerCount > 0;
+  const miniActive = round.mini.playerCount > 0;
+  const classicDone = !classicActive || round.classic.status === "finished";
+  const miniDone = !miniActive || round.mini.status === "finished";
+
+  round.status = classicDone && miniDone ? "finished" : "playing";
+
+  const primaryFinished =
+    round.classic.winner ? round.classic : round.mini.winner ? round.mini : null;
+  if (primaryFinished) {
+    round.winnerId = primaryFinished.winnerId;
+    round.winner = primaryFinished.winner;
+    round.winningCardIds = primaryFinished.winningCardIds;
+    round.finishedAt = primaryFinished.finishedAt;
   }
 };
 
@@ -298,58 +466,49 @@ const advanceRounds = () => {
   let rolledOver = false;
 
   if (now >= lobbyCountdownEnd) {
-    if (lobbyPlayers.size > 0) {
-      const playersSnapshot = Array.from(lobbyPlayers.values()).map((p) => ({
+    const playersSnapshot = Array.from(lobbyPlayers.values())
+      .filter(
+        (p) =>
+          Array.isArray(p.cardIds) &&
+          p.cardIds.length > 0 &&
+          !isDisqualifiedSarpOrHouse(p),
+      )
+      .map((p) => ({
         ...p,
-        cardIds: [...p.cardIds],
+        cardIds: Array.from(new Set(p.cardIds)),
       }));
+
+    const distinctUserIds = new Set(playersSnapshot.map((p) => p.userId));
+
+    if (playersSnapshot.length > 0 && distinctUserIds.size >= 2) {
       const totalStakePool = playersSnapshot.reduce(
         (sum, p) => sum + p.cardIds.length * p.betAmount,
-        0
+        0,
       );
       const startedAt =
         now - lobbyCountdownEnd > ROUND_DURATION_MS ? now : lobbyCountdownEnd;
 
-      const classicAdminCards = playersSnapshot
-        .filter((p) => p.mode !== "mini" && p.isAdminWinner)
-        .flatMap((p) => p.cardIds);
-      const classicNonAdminCards = playersSnapshot
-        .filter((p) => p.mode !== "mini" && !p.isAdminWinner)
-        .flatMap((p) => p.cardIds);
+      const classicPlayers = playersSnapshot.filter((p) => p.mode !== "mini");
+      const miniPlayers = playersSnapshot.filter((p) => p.mode === "mini");
 
-      const miniAdminCards = playersSnapshot
-        .filter((p) => p.mode === "mini" && p.isAdminWinner)
-        .flatMap((p) => p.cardIds);
-      const miniNonAdminCards = playersSnapshot
-        .filter((p) => p.mode === "mini" && !p.isAdminWinner)
-        .flatMap((p) => p.cardIds);
+      const classicState = createModeRoundState("classic", classicPlayers);
+      const miniState = createModeRoundState("mini", miniPlayers);
 
-      const classicManaged = buildManagedDrawOrder(
-        "classic",
-        classicAdminCards,
-        classicNonAdminCards
-      );
-      const miniManaged = buildManagedDrawOrder(
-        "mini",
-        miniAdminCards,
-        miniNonAdminCards
-      );
-
-      activeRounds.set(currentLobbyRound, {
+      const newRound: ActiveRound = {
         roundNumber: currentLobbyRound,
         status: "playing",
         startedAt,
-        classicDrawOrder: classicManaged.drawOrder,
-        classicMaxDrawCount: classicManaged.maxDrawCount,
-        miniDrawOrder: miniManaged.drawOrder,
-        miniMaxDrawCount: miniManaged.maxDrawCount,
+        classic: classicState,
+        mini: miniState,
         players: playersSnapshot,
         totalStakePool,
         winnerId: null,
         winner: null,
         winningCardIds: [],
         finishedAt: null,
-      });
+      };
+      syncActiveRoundSummary(newRound);
+      activeRounds.set(currentLobbyRound, newRound);
 
       currentLobbyRound += 1;
       lobbyPlayers.clear();
@@ -360,13 +519,38 @@ const advanceRounds = () => {
           ? now + ROUND_DURATION_MS
           : startedAt + ROUND_DURATION_MS;
     } else {
-      localStakes = [];
-      lobbyCountdownEnd = now + ROUND_DURATION_MS;
+      // Less than 2 distinct users (0 or 1 player): do NOT start game round.
+      // If 1 player is waiting, preserve their staked cards and extend countdown so they wait for player #2.
+      if (playersSnapshot.length > 0) {
+        lobbyCountdownEnd = now + ROUND_DURATION_MS;
+      } else {
+        lobbyPlayers.clear();
+        localStakes = [];
+        if (lastClearedEmptyRound !== currentLobbyRound) {
+          lastClearedEmptyRound = currentLobbyRound;
+          rolledOver = true;
+        }
+        lobbyCountdownEnd = now + ROUND_DURATION_MS;
+      }
     }
   }
 
-  // Prune old rounds older than 15 minutes
+  // Ensure every active staked round advances and finalizes fairly even if clients disconnect
   for (const [rNum, rData] of activeRounds.entries()) {
+    for (const modeState of [rData.classic, rData.mini]) {
+      if (modeState.status === "playing" && modeState.playerCount > 0) {
+        const intervalMs =
+          modeState.mode === "mini"
+            ? APP_CONFIG.GAME.CALL_INTERVAL_MINI_MS
+            : APP_CONFIG.GAME.CALL_INTERVAL_CLASSIC_MS;
+        const elapsedMs = Math.max(0, now - rData.startedAt);
+        const rawCount = Math.min(
+          modeState.drawOrder.length,
+          Math.floor(elapsedMs / intervalMs) + 1,
+        );
+        autoFinalizeStakedRoundIfNeeded(rData, modeState, rawCount);
+      }
+    }
     if (now - rData.startedAt > 15 * 60_000) {
       activeRounds.delete(rNum);
     }
@@ -389,67 +573,242 @@ const findLocalProfile = (userId: unknown): LocalProfile | undefined => {
     (p) =>
       (!Number.isNaN(numericId) && p.telegram_id === numericId) ||
       p.id === strId ||
-      (strId.length >= 9 && p.phone.endsWith(strId))
+      (strId.length >= 9 && p.phone.endsWith(strId)),
   );
 };
 
-const isUserAuthorizedAdminWinner = async (
-  userId: unknown,
-): Promise<boolean> => {
-  const rawStr = String(userId ?? "").trim();
-  if (rawStr && isAuthorizedAdminPhone(rawStr)) {
-    return true;
+const recordRoundWinPayout = async (params: {
+  roundNumber?: number;
+  winnerId: number;
+  winnerUsername: string;
+  prizeAmount: number;
+  totalStakePool: number;
+  cardId: number;
+  winningCardIds: number[];
+  mode: "classic" | "mini";
+  calledNumbers: number[];
+  winNumbers: number[];
+  playerCount: number;
+}): Promise<void> => {
+  const {
+    roundNumber,
+    winnerId,
+    winnerUsername,
+    prizeAmount,
+    totalStakePool,
+    cardId,
+    winningCardIds,
+    mode,
+    calledNumbers,
+    winNumbers,
+    playerCount,
+  } = params;
+
+  if (isDisqualifiedSarpOrHouse({ userId: winnerId, username: winnerUsername })) {
+    return;
   }
 
-  const localProf = findLocalProfile(userId);
-  if (
-    localProf &&
-    (Boolean(localProf.is_admin) ||
-      isAuthorizedAdminOrOwner(localProf.email, localProf.phone))
-  ) {
-    return true;
-  }
+  const numericPrize = Math.max(0, Number(prizeAmount) || 0);
+  const houseFee = Math.max(0, Math.round((totalStakePool - numericPrize) * 100) / 100);
 
-  if (supabase && rawStr) {
-    try {
-      const numericId = Number(userId);
-      if (!Number.isNaN(numericId) && numericId > 0) {
-        const { data } = await supabase
-          .from("profiles")
-          .select("telegram_id, phone, email, is_admin")
-          .eq("telegram_id", numericId)
-          .maybeSingle();
-        if (data) {
-          return (
-            Boolean(data.is_admin) ||
-            isAuthorizedAdminOrOwner(
-              typeof data.email === "string" ? data.email : "",
-              typeof data.phone === "string" ? data.phone : "",
-            )
-          );
-        }
-      } else {
-        const { data } = await supabase
-          .from("profiles")
-          .select("id, phone, email, is_admin")
-          .eq("id", rawStr)
-          .maybeSingle();
-        if (data) {
-          return (
-            Boolean(data.is_admin) ||
-            isAuthorizedAdminOrOwner(
-              typeof data.email === "string" ? data.email : "",
-              typeof data.phone === "string" ? data.phone : "",
-            )
-          );
-        }
-      }
-    } catch {
-      // Fallback to local result below
+  const winnerProfile = findLocalProfile(winnerId);
+  if (winnerProfile) {
+    if (isDisqualifiedSarpOrHouse(winnerProfile)) return;
+    winnerProfile.balance = Number((winnerProfile.balance + numericPrize).toFixed(2));
+    winnerProfile.games_won += 1;
+    if (winnerProfile.has_deposited) {
+      winnerProfile.games_won_after_deposit += 1;
     }
   }
 
-  return false;
+  if (supabase) {
+    // Prefer secure PostgreSQL/Supabase RPC function when migration is installed
+    try {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc(
+        "complete_bingo_round_fair",
+        {
+          p_round_number: roundNumber || null,
+          p_winner_id: winnerId,
+          p_prize_amount: numericPrize,
+          p_total_stake_pool: totalStakePool,
+          p_house_fee: houseFee,
+          p_card_id: cardId,
+          p_winning_card_ids: winningCardIds,
+          p_mode: mode,
+          p_called_numbers: calledNumbers,
+          p_win_numbers: winNumbers,
+          p_player_count: Math.max(1, playerCount),
+        },
+      );
+      if (!rpcErr && rpcData) {
+        return;
+      }
+      if (
+        rpcErr &&
+        rpcErr.code !== "42883" &&
+        rpcErr.code !== "PGRST202" &&
+        !String(rpcErr.message || "").includes("complete_bingo_round_fair")
+      ) {
+        console.warn("complete_bingo_round_fair RPC error, using fallback:", rpcErr.message);
+      }
+    } catch (rpcCatchErr) {
+      console.warn("complete_bingo_round_fair RPC exception, using fallback:", rpcCatchErr);
+    }
+
+    const { data: existingProf } = await supabase
+      .from("profiles")
+      .select("balance, games_won, games_won_after_deposit, has_deposited, phone")
+      .eq("telegram_id", winnerId)
+      .maybeSingle();
+
+    if (existingProf) {
+      const nextBal = Number((Number(existingProf.balance || 0) + numericPrize).toFixed(2));
+      const nextWins = Number(existingProf.games_won || 0) + 1;
+      const nextWinsAfterDep = existingProf.has_deposited
+        ? Number(existingProf.games_won_after_deposit || 0) + 1
+        : Number(existingProf.games_won_after_deposit || 0);
+
+      await supabase
+        .from("profiles")
+        .update({
+          balance: nextBal,
+          games_won: nextWins,
+          games_won_after_deposit: nextWinsAfterDep,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("telegram_id", winnerId);
+
+      await supabase.from("transactions").insert([
+        {
+          user_id: winnerId,
+          phone: existingProf.phone || null,
+          amount: numericPrize,
+          type: "game_reward",
+          status: "completed",
+          payment_provider: "Game Prize",
+          metadata: { roundNumber, cardId, winningCardIds, mode },
+        },
+      ]);
+    }
+
+    const { error } = await supabase.from("game_history").insert([
+      {
+        round_number: roundNumber || null,
+        winner_id: winnerId,
+        prize_amount: numericPrize,
+        total_stake_pool: totalStakePool,
+        house_fee: houseFee,
+        card_id: cardId,
+        winning_card_ids: winningCardIds,
+        mode,
+        called_numbers: calledNumbers,
+        win_numbers: winNumbers,
+        player_count: Math.max(1, playerCount),
+        status: "completed",
+      },
+    ]);
+    if (error) {
+      console.error("Failed to insert game_history:", error);
+    }
+    return;
+  }
+
+  localGames.unshift({
+    id: `gm-${crypto.randomBytes(4).toString("hex")}`,
+    winner_id: winnerId,
+    prize_amount: numericPrize,
+    card_id: cardId,
+    mode,
+    called_numbers: calledNumbers,
+    win_numbers: winNumbers,
+    player_count: Math.max(1, playerCount),
+    created_at: new Date().toISOString(),
+  });
+  localTransactions.unshift({
+    id: `tx-win-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`,
+    user_id: winnerId,
+    amount: numericPrize,
+    type: "game_reward",
+    status: "completed",
+    payment_provider: "Game Prize",
+    metadata: { roundNumber, cardId, winningCardIds, mode },
+    created_at: new Date().toISOString(),
+  });
+};
+
+/**
+ * Automatically resolves a round to the genuine staked card that hit a winning
+ * Bingo pattern earliest on the CSPRNG drawOrder (using CSPRNG tie-breaking
+ * if multiple staked cards completed on the exact same ball) when no client
+ * claimed during the live claim grace window. Never awards to House/Home.
+ */
+const autoFinalizeStakedRoundIfNeeded = (
+  round: ActiveRound,
+  modeState: ModeRoundState,
+  currentBallCount: number,
+) => {
+  if (modeState.status !== "playing") return;
+  if (modeState.playerCount === 0 || modeState.firstWinIndex < 0) return;
+
+  const firstWinBalls = modeState.firstWinIndex + 1;
+  const graceBalls = modeState.mode === "mini" ? 4 : 4;
+  const autoResolveAt = Math.min(modeState.drawOrder.length, firstWinBalls + graceBalls);
+  if (currentBallCount < autoResolveAt) return;
+
+  const modePlayers = round.players.filter(
+    (p) =>
+      (modeState.mode === "mini" ? p.mode === "mini" : p.mode !== "mini") &&
+      p.cardIds.length > 0 &&
+      !isDisqualifiedSarpOrHouse(p),
+  );
+  if (modePlayers.length === 0) return;
+
+  const eligibleStakedWinners = modeState.eligibleFirstWinners.filter((cid) =>
+    modePlayers.some((p) => p.cardIds.includes(cid)),
+  );
+  const winningCardId = pickRandomItem(eligibleStakedWinners);
+  if (!winningCardId) return;
+
+  const ownerPlayer = modePlayers.find((p) => p.cardIds.includes(winningCardId));
+  if (!ownerPlayer || isDisqualifiedSarpOrHouse(ownerPlayer)) return;
+
+  const ownerWinningCards = eligibleStakedWinners.filter((cid) =>
+    ownerPlayer.cardIds.includes(cid),
+  );
+  const finalWinningCards =
+    ownerWinningCards.length > 0 ? ownerWinningCards : [winningCardId];
+  const serverPrize = Math.floor(
+    modeState.totalStakePool * (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT),
+  );
+  const calledNumbers = modeState.drawOrder.slice(0, firstWinBalls);
+  const winNumbers = modeState.winningLinesByCard[winningCardId] || [];
+
+  modeState.status = "finished";
+  modeState.winnerId = ownerPlayer.userId;
+  modeState.winner =
+    finalWinningCards.length > 1
+      ? `${ownerPlayer.username} (${finalWinningCards.length})`
+      : ownerPlayer.username;
+  modeState.winningCardIds = finalWinningCards;
+  modeState.prizeAmount = serverPrize;
+  modeState.finishedAt = Date.now();
+  modeState.finishedBallCount = Math.min(currentBallCount, autoResolveAt);
+  modeState.payoutRecorded = true;
+  syncActiveRoundSummary(round);
+
+  void recordRoundWinPayout({
+    roundNumber: round.roundNumber,
+    winnerId: ownerPlayer.userId,
+    winnerUsername: ownerPlayer.username,
+    prizeAmount: serverPrize,
+    totalStakePool: modeState.totalStakePool,
+    cardId: winningCardId,
+    winningCardIds: finalWinningCards,
+    mode: modeState.mode,
+    calledNumbers,
+    winNumbers,
+    playerCount: modePlayers.length,
+  });
 };
 
 const getPhoneVariants = (raw: string): string[] => {
@@ -863,7 +1222,7 @@ const createApp = () => {
                 phone: "+251950842537",
                 email: OWNER_EMAIL,
                 password: hashUserPassword(password),
-                balance: 25,
+                balance: APP_CONFIG.BONUS.NEW_USER_ETB,
                 bonus_balance: 0,
                 telegram_id: fiveDigitId,
                 referral_id: String(fiveDigitId),
@@ -952,20 +1311,17 @@ const createApp = () => {
         return res.status(400).json({ error: "Password must be at least 6 characters" });
       }
 
-      if (!rawPhone && !rawEmail) {
+      if (!rawPhone) {
         return res
           .status(400)
-          .json({ error: "Please provide a phone number or email address" });
+          .json({ error: "Phone number is required for registration" });
       }
 
-      let cleanPhone = "";
-      if (rawPhone) {
-        cleanPhone = normalizeEthiopianPhone(rawPhone);
-        if (!cleanPhone) {
-          return res.status(400).json({
-            error: "Enter a valid Ethiopian phone number (e.g. 0912345678 or +251912345678)",
-          });
-        }
+      const cleanPhone = normalizeEthiopianPhone(rawPhone);
+      if (!cleanPhone) {
+        return res.status(400).json({
+          error: "Enter a valid Ethiopian phone number (e.g. 0912345678 or +251912345678)",
+        });
       }
 
       let cleanEmail = "";
@@ -1071,8 +1427,8 @@ const createApp = () => {
               phone: cleanPhone || null,
               email: cleanEmail || null,
               password: passwordHash,
-              balance: 25,
-              bonus_balance: validReferrerId ? 15 : 0,
+              balance: APP_CONFIG.BONUS.NEW_USER_ETB,
+              bonus_balance: validReferrerId ? APP_CONFIG.BONUS.INVITE_BONUS_ETB : 0,
               telegram_id: fiveDigitId,
               referral_id: String(fiveDigitId),
               referrer_id: validReferrerId,
@@ -1093,7 +1449,7 @@ const createApp = () => {
         if (validReferrerId) {
           await supabase.rpc("add_bonus_to_referrer", {
             r_id: validReferrerId,
-            amount: 15,
+            amount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
           });
         }
 
@@ -1148,12 +1504,14 @@ const createApp = () => {
           : undefined;
 
       if (referrer) {
-        referrer.bonus_balance = Number((referrer.bonus_balance + 15).toFixed(2));
+        referrer.bonus_balance = Number(
+          (referrer.bonus_balance + APP_CONFIG.BONUS.INVITE_BONUS_ETB).toFixed(2),
+        );
         referrer.referrals_count += 1;
         localTransactions.unshift({
           id: `tx-ref-${Date.now()}`,
           user_id: referrer.telegram_id,
-          amount: 15,
+          amount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
           type: "referral_bonus",
           status: "completed",
           metadata: { invitedUsername: cleanUsername, invitedId: String(fiveDigitId) },
@@ -1169,8 +1527,8 @@ const createApp = () => {
         phone: cleanPhone,
         email: cleanEmail || undefined,
         password: passwordHash,
-        balance: 25,
-        bonus_balance: referrer ? 15 : 0,
+        balance: APP_CONFIG.BONUS.NEW_USER_ETB,
+        bonus_balance: referrer ? APP_CONFIG.BONUS.INVITE_BONUS_ETB : 0,
         games_played: 0,
         games_won: 0,
         games_won_after_deposit: 0,
@@ -1199,7 +1557,7 @@ const createApp = () => {
     }
   });
 
-  // Apply Invitation Code / 5-Digit Referral ID (15 ETB Invite Bonus)
+  // Apply Invitation Code / 5-Digit Referral ID (Invite Bonus)
   app.post("/api/referrals/apply", async (req: Request, res: Response) => {
     try {
       const { userId, referralCode } = req.body as {
@@ -1239,7 +1597,9 @@ const createApp = () => {
           return res.status(404).json({ error: "No player found with this invitation ID" });
         }
 
-        const newBonus = Number((Number(userProfile.bonus_balance || 0) + 15).toFixed(2));
+        const newBonus = Number(
+          (Number(userProfile.bonus_balance || 0) + APP_CONFIG.BONUS.INVITE_BONUS_ETB).toFixed(2),
+        );
         await supabase
           .from("profiles")
           .update({ bonus_balance: newBonus, referrer_id: refProfile.telegram_id })
@@ -1247,12 +1607,12 @@ const createApp = () => {
 
         await supabase.rpc("add_bonus_to_referrer", {
           r_id: refProfile.telegram_id,
-          amount: 15,
+          amount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
         });
 
         return res.status(200).json({
           success: true,
-          bonusAmount: 15,
+          bonusAmount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
           bonus_balance: newBonus,
           referrer_id: refProfile.telegram_id,
           referrerUsername: refProfile.username,
@@ -1278,14 +1638,18 @@ const createApp = () => {
       }
 
       userProfile.referrer_id = referrer.telegram_id;
-      userProfile.bonus_balance = Number((userProfile.bonus_balance + 15).toFixed(2));
-      referrer.bonus_balance = Number((referrer.bonus_balance + 15).toFixed(2));
+      userProfile.bonus_balance = Number(
+        (userProfile.bonus_balance + APP_CONFIG.BONUS.INVITE_BONUS_ETB).toFixed(2),
+      );
+      referrer.bonus_balance = Number(
+        (referrer.bonus_balance + APP_CONFIG.BONUS.INVITE_BONUS_ETB).toFixed(2),
+      );
       referrer.referrals_count += 1;
 
       localTransactions.unshift({
         id: `tx-ref-${Date.now()}`,
         user_id: referrer.telegram_id,
-        amount: 15,
+        amount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
         type: "referral_bonus",
         status: "completed",
         metadata: {
@@ -1297,7 +1661,7 @@ const createApp = () => {
 
       return res.status(200).json({
         success: true,
-        bonusAmount: 15,
+        bonusAmount: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
         bonus_balance: userProfile.bonus_balance,
         referrer_id: referrer.telegram_id,
         referrerUsername: referrer.username,
@@ -1356,7 +1720,14 @@ const createApp = () => {
     advanceRounds();
 
     const joinedRoundParam = Number(req.query.joinedRound);
-    const userIdParam = Number(req.query.userId);
+    let userIdParam = Number(req.query.userId);
+    if (Number.isNaN(userIdParam) || userIdParam <= 0) {
+      const altProf =
+        findLocalProfile(req.query.altUserId) || findLocalProfile(req.query.phone);
+      if (altProf?.telegram_id) {
+        userIdParam = altProf.telegram_id;
+      }
+    }
 
     const activeList = Array.from(activeRounds.values()).sort(
       (a, b) => b.roundNumber - a.roundNumber
@@ -1399,19 +1770,19 @@ const createApp = () => {
 
     if (!Number.isNaN(userIdParam) && userIdParam > 0) {
       for (const round of activeList) {
-        if (round.status !== "playing") continue;
         const playerEntry = round.players.find((p) => p.userId === userIdParam);
-        if (playerEntry && playerEntry.cardIds.length > 0) {
-          userActiveRound = {
-            roundNumber: round.roundNumber,
-            startedAt: round.startedAt,
-            cardIds: playerEntry.cardIds,
-            betAmount: playerEntry.betAmount,
-            mode: playerEntry.mode,
-            playerCount: round.players.length,
-          };
-          break;
-        }
+        if (!playerEntry || playerEntry.cardIds.length === 0) continue;
+        const modeState = playerEntry.mode === "mini" ? round.mini : round.classic;
+        if (modeState.status !== "playing") continue;
+        userActiveRound = {
+          roundNumber: round.roundNumber,
+          startedAt: round.startedAt,
+          cardIds: playerEntry.cardIds,
+          betAmount: playerEntry.betAmount,
+          mode: playerEntry.mode,
+          playerCount: modeState.playerCount,
+        };
+        break;
       }
     }
 
@@ -1439,34 +1810,92 @@ const createApp = () => {
     });
   });
 
-  // Explicit Join Confirmation for Current Lobby Round
+  // Explicit Join Confirmation for Current Lobby Round (enforces staked-only & no card swapping)
   app.post("/api/game/join", async (req: Request, res: Response) => {
     advanceRounds();
-    const { userId, username, cardIds, betAmount, mode } = req.body as {
+    await pendingClearStakes;
+    const { userId, altUserId, phone, email, username, cardIds, betAmount, mode } = req.body as {
       userId?: number | string;
+      altUserId?: string;
+      phone?: string;
+      email?: string;
       username?: string;
       cardIds?: number[];
       betAmount?: number;
       mode?: "classic" | "mini";
     };
 
-    const profile = findLocalProfile(userId);
-    const numericUserId = profile?.telegram_id || Number(userId) || Math.floor(10000 + Math.random() * 90000);
-    const isAdminWinner = await isUserAuthorizedAdminWinner(numericUserId);
+    const profile =
+      findLocalProfile(userId) || findLocalProfile(altUserId) || findLocalProfile(phone);
+    let numericUserId = profile?.telegram_id || Number(userId);
+    let resolvedDbUsername = profile?.username || "";
+
+    if ((Number.isNaN(numericUserId) || numericUserId <= 0) && supabase) {
+      const sbProf =
+        (phone ? await findSupabaseProfileByIdentifier(phone) : null) ||
+        (email ? await findSupabaseProfileByIdentifier(email) : null) ||
+        (altUserId ? await findSupabaseProfileByIdentifier(altUserId) : null);
+      if (sbProf?.telegram_id) {
+        numericUserId = Number(sbProf.telegram_id);
+        resolvedDbUsername = String(sbProf.username || "");
+      }
+    }
+
+    if (!numericUserId || Number.isNaN(numericUserId) || numericUserId <= 0) {
+      return res.status(400).json({ error: "Valid userId is required" });
+    }
+
+    if (
+      isDisqualifiedSarpOrHouse({
+        userId: numericUserId,
+        username: username || resolvedDbUsername,
+      })
+    ) {
+      return res.status(403).json({ error: "This account is not eligible to play or win rounds" });
+    }
+
     const existing = lobbyPlayers.get(numericUserId);
-    const mergedCards = Array.from(
-      new Set([...(existing?.cardIds || []), ...(Array.isArray(cardIds) ? cardIds : [])])
-    );
+    let verifiedCards = existing?.cardIds ? [...existing.cardIds] : [];
+
+    // Reconcile verified staked cards from DB/localStakes without permitting arbitrary card swaps
+    if (verifiedCards.length === 0) {
+      if (supabase) {
+        try {
+          const { data: stakedRows } = await supabase
+            .from("current_stakes")
+            .select("card_id")
+            .eq("user_id", numericUserId);
+          if (Array.isArray(stakedRows)) {
+            verifiedCards = stakedRows
+              .map((r) => Number(r.card_id))
+              .filter((id) => Number.isInteger(id) && id >= 1 && id <= 400);
+          }
+        } catch {
+          // Ignore transient lookup error
+        }
+      } else {
+        verifiedCards = localStakes
+          .filter((s) => s.user_id === numericUserId)
+          .map((s) => s.card_id);
+      }
+    }
+
+    const requestedCards = Array.isArray(cardIds)
+      ? cardIds.map(Number).filter((id) => Number.isInteger(id) && id >= 1 && id <= 400)
+      : [];
+    const allowedSet = new Set(verifiedCards);
+    const mergedCards = verifiedCards.length > 0
+      ? verifiedCards
+      : requestedCards.filter((id) => allowedSet.has(id));
 
     if (mergedCards.length > 0) {
       lobbyPlayers.set(numericUserId, {
         userId: numericUserId,
-        username: username || profile?.username || existing?.username || `Player_${numericUserId}`,
+        username: username || resolvedDbUsername || existing?.username || `Player_${numericUserId}`,
         cardIds: mergedCards,
         betAmount: Number(betAmount) || existing?.betAmount || 50,
         mode: mode === "mini" ? "mini" : existing?.mode || "classic",
         joinedAt: existing?.joinedAt || new Date().toISOString(),
-        isAdminWinner: Boolean(existing?.isAdminWinner || isAdminWinner),
       });
     }
 
@@ -1476,6 +1905,7 @@ const createApp = () => {
       countdown_end: new Date(lobbyCountdownEnd).toISOString(),
       secondsRemaining: getLobbySecondsRemaining(),
       players: lobbyPlayers.size,
+      cardIds: mergedCards,
     });
   });
 
@@ -1483,38 +1913,46 @@ const createApp = () => {
   app.get("/api/game/round/:roundNumber", (req: Request, res: Response) => {
     advanceRounds();
     const roundNumber = Number(req.params.roundNumber);
-    const mode = req.query.mode === "mini" ? "mini" : "classic";
+    const mode: "classic" | "mini" = req.query.mode === "mini" ? "mini" : "classic";
 
     const round = activeRounds.get(roundNumber);
     if (!round) {
       return res.status(404).json({ error: "Round not found or not yet started" });
     }
 
-    const intervalMs = mode === "mini" ? 1500 : 2000;
-    const drawOrder = mode === "mini" ? round.miniDrawOrder : round.classicDrawOrder;
-    const maxDrawCount = mode === "mini" ? round.miniMaxDrawCount : round.classicMaxDrawCount;
-    const effectiveLimit = Math.min(drawOrder.length, maxDrawCount);
+    const modeState = mode === "mini" ? round.mini : round.classic;
+    const intervalMs =
+      mode === "mini"
+        ? APP_CONFIG.GAME.CALL_INTERVAL_MINI_MS
+        : APP_CONFIG.GAME.CALL_INTERVAL_CLASSIC_MS;
     const elapsedMs = Math.max(0, Date.now() - round.startedAt);
-    const count = Math.min(effectiveLimit, Math.floor(elapsedMs / intervalMs) + 1);
+    const rawCount = Math.min(
+      modeState.drawOrder.length,
+      Math.floor(elapsedMs / intervalMs) + 1,
+    );
 
-    if (count >= effectiveLimit && round.status === "playing" && !round.winner) {
-      round.status = "finished";
-      round.winnerId = 0;
-      round.winner = "HOUSE (NO WINNER)";
-      round.winningCardIds = [];
-      round.finishedAt = Date.now();
+    if (modeState.status === "playing") {
+      autoFinalizeStakedRoundIfNeeded(round, modeState, rawCount);
     }
+
+    const displayCount =
+      modeState.status === "finished" && modeState.finishedBallCount !== null
+        ? modeState.finishedBallCount
+        : modeState.playerCount === 0
+          ? 0
+          : rawCount;
 
     return res.status(200).json({
       roundNumber: round.roundNumber,
-      status: round.status,
+      status: modeState.status,
       startedAt: round.startedAt,
-      drawnNumbers: drawOrder.slice(0, count),
-      playerCount: round.players.length,
-      totalStakePool: round.totalStakePool,
-      winner: round.winner,
-      winnerId: round.winnerId,
-      winningCardIds: round.winningCardIds,
+      drawnNumbers: modeState.drawOrder.slice(0, displayCount),
+      playerCount: modeState.playerCount,
+      totalStakePool: modeState.totalStakePool,
+      prizeAmount: modeState.prizeAmount,
+      winner: modeState.winner,
+      winnerId: modeState.winnerId,
+      winningCardIds: modeState.winningCardIds,
     });
   });
 
@@ -1522,18 +1960,24 @@ const createApp = () => {
   app.get("/api/stakes", async (_req: Request, res: Response) => {
     try {
       advanceRounds();
+      await pendingClearStakes;
       if (supabase) {
         const { data, error } = await supabase.from("current_stakes").select("*");
         if (error) throw error;
+        const cleanStakes = (data || []).filter(
+          (row) => !DISQUALIFIED_SARP_AND_HOUSE_IDS.has(Number(row.user_id)),
+        );
         return res.status(200).json({
-          stakes: data || [],
+          stakes: cleanStakes,
           roundNumber: currentLobbyRound,
           countdown_end: new Date(lobbyCountdownEnd).toISOString(),
           secondsRemaining: getLobbySecondsRemaining(),
         });
       }
       return res.status(200).json({
-        stakes: localStakes,
+        stakes: localStakes.filter(
+          (row) => !DISQUALIFIED_SARP_AND_HOUSE_IDS.has(Number(row.user_id)),
+        ),
         roundNumber: currentLobbyRound,
         countdown_end: new Date(lobbyCountdownEnd).toISOString(),
         secondsRemaining: getLobbySecondsRemaining(),
@@ -1544,13 +1988,17 @@ const createApp = () => {
     }
   });
 
-  // Stake Card
+  // Stake Card (Admin & Regular Players treated identically; sarp/house blocked)
   app.post("/api/stake", async (req: Request, res: Response) => {
     try {
       advanceRounds();
+      await pendingClearStakes;
       const {
         cardId,
         userId,
+        altUserId,
+        phone,
+        email,
         username,
         betAmount,
         mode,
@@ -1560,6 +2008,9 @@ const createApp = () => {
       } = req.body as {
         cardId: number;
         userId: number | string;
+        altUserId?: string;
+        phone?: string;
+        email?: string;
         username?: string;
         betAmount?: number;
         mode?: "classic" | "mini";
@@ -1568,36 +2019,135 @@ const createApp = () => {
         gamesPlayed: number;
       };
 
-      const prof = findLocalProfile(userId);
+      const numericCardId = Number(cardId);
+      if (
+        !Number.isInteger(numericCardId) ||
+        numericCardId < 1 ||
+        numericCardId > APP_CONFIG.GAME.TOTAL_CARDS_AVAILABLE
+      ) {
+        return res.status(400).json({ error: "Invalid card ID" });
+      }
+
+      const prof =
+        findLocalProfile(userId) || findLocalProfile(altUserId) || findLocalProfile(phone);
       let numericUserId = prof?.telegram_id ?? Number(userId);
-      if (isNaN(numericUserId) || numericUserId <= 0) {
-        numericUserId = Math.floor(Math.random() * 89999) + 10000;
+      let resolvedUsername = username || prof?.username || "";
+
+      if ((Number.isNaN(numericUserId) || numericUserId <= 0) && supabase) {
+        const sbProf =
+          (phone ? await findSupabaseProfileByIdentifier(phone) : null) ||
+          (email ? await findSupabaseProfileByIdentifier(email) : null) ||
+          (altUserId ? await findSupabaseProfileByIdentifier(altUserId) : null);
+        if (sbProf?.telegram_id) {
+          numericUserId = Number(sbProf.telegram_id);
+          if (!resolvedUsername && sbProf.username) {
+            resolvedUsername = String(sbProf.username);
+          }
+        }
+      }
+
+      if (Number.isNaN(numericUserId) || numericUserId <= 0) {
+        numericUserId = generateUniqueFiveDigitId();
       }
 
       if (supabase) {
-        await supabase.from("profiles").upsert(
-          {
-            telegram_id: numericUserId,
-            username: username || "WebPlayer_" + numericUserId,
+        const { data: dbProfRow } = await supabase
+          .from("profiles")
+          .select("username")
+          .eq("telegram_id", numericUserId)
+          .maybeSingle();
+        if (dbProfRow?.username && !resolvedUsername) {
+          resolvedUsername = String(dbProfRow.username);
+        }
+        if (
+          isDisqualifiedSarpOrHouse({
+            userId: numericUserId,
+            username: dbProfRow?.username || resolvedUsername,
+          })
+        ) {
+          return res.status(403).json({
+            error: "Sarp/house accounts cannot stake cards or win rounds",
+          });
+        }
+      } else if (
+        isDisqualifiedSarpOrHouse({
+          userId: numericUserId,
+          username: resolvedUsername,
+        })
+      ) {
+        return res.status(403).json({
+          error: "Sarp/house accounts cannot stake cards or win rounds",
+        });
+      }
+
+      const numericBetAmount = Number(betAmount) || 50;
+
+      for (const existingLobbyPlayer of lobbyPlayers.values()) {
+        if (
+          existingLobbyPlayer.betAmount === numericBetAmount &&
+          existingLobbyPlayer.cardIds.includes(numericCardId) &&
+          existingLobbyPlayer.userId !== numericUserId
+        ) {
+          return res.status(409).json({ error: "Card already staked" });
+        }
+      }
+
+      if (supabase) {
+        const { data: updatedProfRows } = await supabase
+          .from("profiles")
+          .update({
             balance: newMain,
             bonus_balance: newBonus,
             games_played: gamesPlayed,
-          },
-          { onConflict: "telegram_id" }
-        );
+            updated_at: new Date().toISOString(),
+          })
+          .eq("telegram_id", numericUserId)
+          .select("telegram_id");
+
+        if (!updatedProfRows || updatedProfRows.length === 0) {
+          await supabase.from("profiles").upsert(
+            {
+              telegram_id: numericUserId,
+              username: resolvedUsername || "WebPlayer_" + numericUserId,
+              balance: newMain,
+              bonus_balance: newBonus,
+              games_played: gamesPlayed,
+            },
+            { onConflict: "telegram_id" }
+          );
+        }
 
         const { error: stakeErr } = await supabase
           .from("current_stakes")
-          .insert({ card_id: cardId, user_id: numericUserId });
+          .insert({ card_id: numericCardId, bet_amount: numericBetAmount, user_id: numericUserId });
 
-        if (stakeErr) throw stakeErr;
+        if (stakeErr) {
+          // Recover from orphaned DB stake left behind by an earlier server restart
+          if (stakeErr.code === "23505") {
+            const { error: retryErr } = await supabase
+              .from("current_stakes")
+              .upsert(
+                {
+                  card_id: numericCardId,
+                  bet_amount: numericBetAmount,
+                  user_id: numericUserId,
+                  staked_at: new Date().toISOString(),
+                },
+                { onConflict: "card_id,bet_amount" }
+              );
+            if (retryErr) throw retryErr;
+          } else {
+            throw stakeErr;
+          }
+        }
       } else {
-        if (localStakes.some((s) => s.card_id === cardId)) {
+        if (localStakes.some((s) => s.card_id === numericCardId && s.bet_amount === numericBetAmount)) {
           return res.status(409).json({ error: "Card already staked" });
         }
         localStakes.push({
-          card_id: cardId,
+          card_id: numericCardId,
           user_id: numericUserId,
+          bet_amount: numericBetAmount,
           staked_at: new Date().toISOString(),
         });
         if (prof) {
@@ -1608,19 +2158,17 @@ const createApp = () => {
       }
 
       const existingPlayer = lobbyPlayers.get(numericUserId);
-      const isAdminWinner = await isUserAuthorizedAdminWinner(numericUserId);
       const updatedCards = existingPlayer
-        ? Array.from(new Set([...existingPlayer.cardIds, Number(cardId)]))
-        : [Number(cardId)];
+        ? Array.from(new Set([...existingPlayer.cardIds, numericCardId]))
+        : [numericCardId];
 
       lobbyPlayers.set(numericUserId, {
         userId: numericUserId,
-        username: username || prof?.username || existingPlayer?.username || `Player_${numericUserId}`,
+        username: resolvedUsername || existingPlayer?.username || `Player_${numericUserId}`,
         cardIds: updatedCards,
         betAmount: Number(betAmount) || existingPlayer?.betAmount || 50,
         mode: mode === "mini" ? "mini" : existingPlayer?.mode || "classic",
         joinedAt: existingPlayer?.joinedAt || new Date().toISOString(),
-        isAdminWinner: Boolean(existingPlayer?.isAdminWinner || isAdminWinner),
       });
 
       return res.status(200).json({
@@ -1854,20 +2402,24 @@ const createApp = () => {
         }
       }
 
-      if (type === "withdraw") {
-        await hydrateWithdrawalSchedule();
-        const withdrawWindow = getWithdrawalWindowInfo();
-        if (!withdrawWindow.isOpen) {
+      if (type === "withdraw" || type === "withdrawal") {
+        const winInfo = getWithdrawalWindowInfo();
+        if (!winInfo.isOpen) {
           return res.status(403).json({
             error:
-              withdrawWindow.mode === "closed"
+              winInfo.mode === "closed"
                 ? "Withdrawals are currently closed by administration."
-                : `Withdrawal close ${withdrawWindow.closedStartLabel} to ${withdrawWindow.closedEndLabel} (EAT). Withdrawal Closed. (Open ${withdrawWindow.startLabel} to ${withdrawWindow.endLabel} EAT; current time: ${withdrawWindow.currentTimeLabel}).`,
+                : `Withdrawals are closed from ${winInfo.closedStartLabel} to ${winInfo.closedEndLabel} (EAT).`,
           });
         }
         if (!numericAmount || numericAmount < APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB) {
           return res.status(400).json({
             error: `Minimum withdrawal is ${APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB} ETB`,
+          });
+        }
+        if (numericAmount > APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB) {
+          return res.status(400).json({
+            error: `Maximum withdrawal is ${APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB.toLocaleString()} ETB`,
           });
         }
 
@@ -1892,13 +2444,13 @@ const createApp = () => {
           if (!userProfile.has_deposited) {
             return res.status(403).json({
               error:
-                "Withdrawal rule for bonus players: you must deposit first and win at least 2 games after your deposit.",
+                `Withdrawal rule for bonus players: you must deposit first and win at least ${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} games after your deposit.`,
             });
           }
           const winsAfterDeposit = Number(userProfile.games_won_after_deposit || 0);
-          if (winsAfterDeposit < 2) {
+          if (winsAfterDeposit < APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT) {
             return res.status(403).json({
-              error: `Withdrawal locked: win at least 2 games after deposit to withdraw (${winsAfterDeposit}/2 won).`,
+              error: `Withdrawal locked: win at least ${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} games after deposit to withdraw (${winsAfterDeposit}/${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} won).`,
             });
           }
           if (Number(userProfile.balance) < numericAmount) {
@@ -1939,12 +2491,12 @@ const createApp = () => {
         if (!prof.has_deposited) {
           return res.status(403).json({
             error:
-              "Withdrawal rule for bonus players: you must deposit first and win at least 2 games after your deposit.",
+              `Withdrawal rule for bonus players: you must deposit first and win at least ${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} games after your deposit.`,
           });
         }
-        if ((prof.games_won_after_deposit || 0) < 2) {
+        if ((prof.games_won_after_deposit || 0) < APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT) {
           return res.status(403).json({
-            error: `Withdrawal locked: win at least 2 games after deposit to withdraw (${prof.games_won_after_deposit || 0}/2 won).`,
+            error: `Withdrawal locked: win at least ${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} games after deposit to withdraw (${prof.games_won_after_deposit || 0}/${APP_CONFIG.BONUS.MIN_WINS_AFTER_DEPOSIT} won).`,
           });
         }
         if (prof.balance < numericAmount) {
@@ -1968,8 +2520,15 @@ const createApp = () => {
       }
 
       if (type === "deposit") {
-        if (!numericAmount || numericAmount < 30) {
-          return res.status(400).json({ error: "Minimum deposit is 30 ETB" });
+        if (!numericAmount || numericAmount < APP_CONFIG.WALLET.MIN_DEPOSIT_ETB) {
+          return res.status(400).json({
+            error: `Minimum deposit is ${APP_CONFIG.WALLET.MIN_DEPOSIT_ETB} ETB`,
+          });
+        }
+        if (numericAmount > APP_CONFIG.WALLET.MAX_DEPOSIT_ETB) {
+          return res.status(400).json({
+            error: `Maximum deposit is ${APP_CONFIG.WALLET.MAX_DEPOSIT_ETB.toLocaleString()} ETB`,
+          });
         }
 
         const depositStatus = "pending";
@@ -2068,12 +2627,17 @@ const createApp = () => {
         return res.status(200).json({ success: true, transaction: newTx });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+            ? String((err as { message: unknown }).message)
+            : String(err);
       return res.status(500).json({ error: msg });
     }
   });
 
-  // Complete Game
+  // Complete Game (100% fair staked-only & server-verified pattern completion)
   app.post("/api/game/complete", async (req: Request, res: Response) => {
     try {
       advanceRounds();
@@ -2101,11 +2665,52 @@ const createApp = () => {
         itemCount?: number;
       };
 
-      const winnerIsAdmin = await isUserAuthorizedAdminWinner(winnerId);
-      if (!winnerIsAdmin) {
+      const numericWinnerId = Number(winnerId);
+      if (!Number.isFinite(numericWinnerId) || numericWinnerId <= 0) {
+        return res.status(400).json({ error: "Valid winnerId is required" });
+      }
+
+      const localWinnerProfile = findLocalProfile(numericWinnerId);
+      let dbWinnerUsername = localWinnerProfile?.username || "";
+      if (supabase && !dbWinnerUsername) {
+        const { data: dbWinnerProf } = await supabase
+          .from("profiles")
+          .select("username")
+          .eq("telegram_id", numericWinnerId)
+          .maybeSingle();
+        if (dbWinnerProf?.username) {
+          dbWinnerUsername = String(dbWinnerProf.username);
+        }
+      }
+
+      if (
+        isDisqualifiedSarpOrHouse({
+          userId: numericWinnerId,
+          username: dbWinnerUsername || winnerUsername,
+        })
+      ) {
         return res.status(403).json({
-          error: "Only authorized admin card can win bingo",
-          winner: "HOUSE (NO WINNER)",
+          error: "House/sarp accounts are never permitted to win from staked cards",
+        });
+      }
+
+      const normalizedMode: "classic" | "mini" = mode === "mini" ? "mini" : "classic";
+      const maxCardId = APP_CONFIG.GAME.TOTAL_CARDS_AVAILABLE;
+      const requestedCards = Array.from(
+        new Set(
+          (Array.isArray(winningCardIds) && winningCardIds.length > 0
+            ? winningCardIds
+            : [Number(cardId)]
+          )
+            .map(Number)
+            .filter((id) => Number.isInteger(id) && id >= 1 && id <= maxCardId),
+        ),
+      );
+
+      // Staked Cards Only (No Stakes = No Winner)
+      if (requestedCards.length === 0) {
+        return res.status(400).json({
+          error: "No staked cards provided; a round without stakes cannot declare a winner",
           winningCardIds: [],
         });
       }
@@ -2117,110 +2722,182 @@ const createApp = () => {
           : undefined;
 
       if (activeRound) {
-        if (activeRound.status === "finished" && activeRound.winner) {
-          return res.status(409).json({
-            error: "Round already won",
-            winner: activeRound.winner,
-            winningCardIds: activeRound.winningCardIds,
+        const modeState =
+          normalizedMode === "mini" ? activeRound.mini : activeRound.classic;
+        const modePlayers = activeRound.players.filter(
+          (p) =>
+            (normalizedMode === "mini" ? p.mode === "mini" : p.mode !== "mini") &&
+            p.cardIds.length > 0,
+        );
+
+        if (modePlayers.length === 0) {
+          return res.status(400).json({
+            error: "No cards were staked in this round",
+            winningCardIds: [],
           });
         }
-        const resolvedWinnerCards =
-          Array.isArray(winningCardIds) && winningCardIds.length > 0
-            ? winningCardIds
-            : [Number(cardId) || 1];
-        activeRound.status = "finished";
-        activeRound.winnerId = Number(winnerId) || 0;
-        activeRound.winner = winnerUsername || `Player_${winnerId}`;
-        activeRound.winningCardIds = resolvedWinnerCards;
-        activeRound.finishedAt = Date.now();
-      }
 
-      const winnerProfile = findLocalProfile(winnerId);
-      const numericPrize = Number(prizeAmount) || 0;
-      if (winnerProfile) {
-        winnerProfile.balance = Number(
-          (winnerProfile.balance + numericPrize).toFixed(2)
+        const playerEntry = modePlayers.find((p) => p.userId === numericWinnerId);
+        if (!playerEntry) {
+          return res.status(403).json({
+            error: "Only players with actively staked cards in this round can win",
+          });
+        }
+
+        // Reject any card-swapping attempt: every claimed card must match the player's locked staked cards
+        const ownedStakedCards = requestedCards.filter((id) =>
+          playerEntry.cardIds.includes(id),
         );
-        winnerProfile.games_won += 1;
-        if (winnerProfile.has_deposited) {
-          winnerProfile.games_won_after_deposit += 1;
-        }
-      }
-
-      if (supabase) {
-        const { data: existingProf } = await supabase
-          .from("profiles")
-          .select("balance, games_won, games_won_after_deposit, has_deposited, phone")
-          .eq("telegram_id", Number(winnerId))
-          .maybeSingle();
-
-        if (existingProf) {
-          const nextBal = Number((Number(existingProf.balance || 0) + numericPrize).toFixed(2));
-          const nextWins = Number(existingProf.games_won || 0) + 1;
-          const nextWinsAfterDep = existingProf.has_deposited
-            ? Number(existingProf.games_won_after_deposit || 0) + 1
-            : Number(existingProf.games_won_after_deposit || 0);
-
-          await supabase
-            .from("profiles")
-            .update({
-              balance: nextBal,
-              games_won: nextWins,
-              games_won_after_deposit: nextWinsAfterDep,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("telegram_id", Number(winnerId));
-
-          await supabase.from("transactions").insert([
-            {
-              user_id: Number(winnerId),
-              phone: existingProf.phone || null,
-              amount: numericPrize,
-              type: "game_reward",
-              status: "completed",
-              payment_provider: "Game Prize",
-              metadata: { roundNumber: activeRound?.roundNumber || roundNumber, cardId, mode },
-            },
-          ]);
+        if (ownedStakedCards.length === 0 || ownedStakedCards.length !== requestedCards.length) {
+          return res.status(403).json({
+            error: "Unstaked or swapped card claim rejected",
+          });
         }
 
-        const { error } = await supabase.from("game_history").insert([
-          {
-            winner_id: winnerId,
-            prize_amount: numericPrize,
-            card_id: cardId,
-            mode,
-            called_numbers: calledNumbers,
-            win_numbers: winNumbers,
-            player_count: activeRound?.players.length || itemCount || 2,
-          },
-        ]);
-        if (error) throw error;
-      } else {
-        localGames.unshift({
-          id: `gm-${Math.random().toString(36).substring(2, 8)}`,
-          winner_id: Number(winnerId) || 0,
-          prize_amount: numericPrize,
-          card_id: Number(cardId) || 1,
-          mode: mode === "mini" ? "mini" : "classic",
-          called_numbers: Array.isArray(calledNumbers) ? calledNumbers : [],
-          win_numbers: Array.isArray(winNumbers) ? winNumbers : [],
-          player_count: activeRound?.players.length || Number(itemCount) || 2,
-          created_at: new Date().toISOString(),
+        if (modeState.status === "finished" && modeState.winner) {
+          if (modeState.winnerId === numericWinnerId) {
+            return res.status(200).json({
+              success: true,
+              alreadyRecorded: true,
+              winner: modeState.winner,
+              winningCardIds: modeState.winningCardIds,
+              prizeAmount: modeState.prizeAmount,
+            });
+          }
+          return res.status(409).json({
+            error: "Round already won",
+            winner: modeState.winner,
+            winningCardIds: modeState.winningCardIds,
+          });
+        }
+
+        const intervalMs =
+          normalizedMode === "mini"
+            ? APP_CONFIG.GAME.CALL_INTERVAL_MINI_MS
+            : APP_CONFIG.GAME.CALL_INTERVAL_CLASSIC_MS;
+        const elapsedMs = Math.max(0, Date.now() - activeRound.startedAt);
+        const count = Math.min(
+          modeState.drawOrder.length,
+          Math.floor(elapsedMs / intervalMs) + 1,
+        );
+        const serverCalled = modeState.drawOrder.slice(0, count);
+        const verifiedMatches = findCompletedCardsFromDrawn(
+          ownedStakedCards,
+          normalizedMode,
+          serverCalled,
+        );
+
+        if (verifiedMatches.length === 0) {
+          return res.status(400).json({
+            error: "Card has not completed a valid Bingo pattern on called numbers",
+            falseBingo: true,
+          });
+        }
+
+        const verifiedCardIds = verifiedMatches.map((m) => m.cardId);
+        const resolvedWinnerName =
+          winnerUsername || playerEntry.username || `Player_${numericWinnerId}`;
+        const formattedWinner =
+          verifiedCardIds.length > 1
+            ? `${resolvedWinnerName} (${verifiedCardIds.length})`
+            : resolvedWinnerName;
+        const serverPrize = Math.floor(
+          modeState.totalStakePool * (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT),
+        );
+
+        modeState.status = "finished";
+        modeState.winnerId = numericWinnerId;
+        modeState.winner = formattedWinner;
+        modeState.winningCardIds = verifiedCardIds;
+        modeState.prizeAmount = serverPrize;
+        modeState.finishedAt = Date.now();
+        modeState.finishedBallCount = count;
+        modeState.payoutRecorded = true;
+        syncActiveRoundSummary(activeRound);
+
+        await recordRoundWinPayout({
+          roundNumber: activeRound.roundNumber,
+          winnerId: numericWinnerId,
+          winnerUsername: resolvedWinnerName,
+          prizeAmount: serverPrize,
+          totalStakePool: modeState.totalStakePool,
+          cardId: verifiedCardIds[0],
+          winningCardIds: verifiedCardIds,
+          mode: normalizedMode,
+          calledNumbers: serverCalled,
+          winNumbers: verifiedMatches[0].winningLine,
+          playerCount: modePlayers.length,
         });
-        localTransactions.unshift({
-          id: `tx-win-${Date.now()}`,
-          user_id: Number(winnerId),
-          amount: numericPrize,
-          type: "game_reward",
-          status: "completed",
-          payment_provider: "Game Prize",
-          metadata: { cardId, mode },
-          created_at: new Date().toISOString(),
+
+        return res.status(200).json({
+          success: true,
+          winner: formattedWinner,
+          winningCardIds: verifiedCardIds,
+          prizeAmount: serverPrize,
+          totalStakePool: modeState.totalStakePool,
         });
       }
 
-      return res.status(200).json({ success: true });
+      // Fallback validation when roundNumber is absent or server restarted mid-round
+      const maxPool = normalizedMode === "mini" ? 30 : 75;
+      const sanitizedCalled = Array.isArray(calledNumbers)
+        ? Array.from(
+            new Set(
+              calledNumbers
+                .map(Number)
+                .filter((n) => Number.isInteger(n) && n >= 1 && n <= maxPool),
+            ),
+          )
+        : [];
+      const verifiedMatches = findCompletedCardsFromDrawn(
+        requestedCards,
+        normalizedMode,
+        sanitizedCalled,
+      );
+
+      if (verifiedMatches.length === 0) {
+        return res.status(400).json({
+          error: "Card has not completed a valid Bingo pattern on called numbers",
+          falseBingo: true,
+        });
+      }
+
+      const verifiedCardIds = verifiedMatches.map((m) => m.cardId);
+      const winnerProfile = findLocalProfile(numericWinnerId);
+      const resolvedWinnerName =
+        winnerUsername || winnerProfile?.username || `Player_${numericWinnerId}`;
+      const formattedWinner =
+        verifiedCardIds.length > 1
+          ? `${resolvedWinnerName} (${verifiedCardIds.length})`
+          : resolvedWinnerName;
+      const numericPrize = Math.max(0, Math.floor(Number(prizeAmount) || 0));
+      const estimatedStakePool = Math.round(
+        numericPrize / (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT),
+      );
+
+      await recordRoundWinPayout({
+        roundNumber: !Number.isNaN(targetRoundNum) && targetRoundNum > 0 ? targetRoundNum : undefined,
+        winnerId: numericWinnerId,
+        winnerUsername: resolvedWinnerName,
+        prizeAmount: numericPrize,
+        totalStakePool: estimatedStakePool,
+        cardId: verifiedCardIds[0],
+        winningCardIds: verifiedCardIds,
+        mode: normalizedMode,
+        calledNumbers: sanitizedCalled,
+        winNumbers:
+          Array.isArray(winNumbers) && winNumbers.length > 0
+            ? winNumbers
+            : verifiedMatches[0].winningLine,
+        playerCount: Math.max(1, Number(itemCount) || 1),
+      });
+
+      return res.status(200).json({
+        success: true,
+        winner: formattedWinner,
+        winningCardIds: verifiedCardIds,
+        prizeAmount: numericPrize,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ error: msg });
@@ -2251,36 +2928,110 @@ const createApp = () => {
     }
   });
 
-  // Real-time Leaderboard & Recent Winner History
+  // Real-time Leaderboard & Recent Winner History (excludes admins, house/test accounts, 37719, and 91357/sarp)
   app.get("/api/leaderboard", async (_req: Request, res: Response) => {
     try {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       const now = Date.now();
       const dayAgo = now - 24 * 60 * 60 * 1000;
       const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
 
       if (supabase) {
-        const [{ data: profilesData, error: profErr }, { data: gamesData, error: gamesErr }] =
-          await Promise.all([
-            supabase
-              .from("profiles")
-              .select("telegram_id, username, balance, bonus_balance, games_played, games_won")
-              .order("balance", { ascending: false })
-              .limit(50),
-            supabase
-              .from("game_history")
-              .select("id, winner_id, prize_amount, card_id, mode, player_count, created_at")
-              .order("created_at", { ascending: false })
-              .limit(50),
-          ]);
+        const [
+          { data: profilesData, error: profErr },
+          { data: adminProfilesData },
+          { data: adminTeamData },
+          { data: gamesData, error: gamesErr },
+          rpcRes,
+        ] = await Promise.all([
+          supabase
+            .from("profiles")
+            .select("telegram_id, username, email, phone, is_admin, balance, bonus_balance, games_played, games_won")
+            .order("balance", { ascending: false })
+            .limit(200),
+          supabase
+            .from("profiles")
+            .select("telegram_id, username, email, phone, is_admin")
+            .eq("is_admin", true),
+          supabase
+            .from("admin_users")
+            .select("email")
+            .eq("is_active", true),
+          supabase
+            .from("game_history")
+            .select("id, winner_id, prize_amount, card_id, mode, player_count, created_at")
+            .order("created_at", { ascending: false })
+            .limit(100),
+          supabase.rpc("get_public_leaderboard", { p_limit: 50 }),
+        ]);
 
         if (profErr) throw profErr;
         if (gamesErr) throw gamesErr;
 
-        const profileList = profilesData || [];
-        const gameList = gamesData || [];
+        const adminTeamEmails = new Set<string>(
+          (adminTeamData || [])
+            .map((a) => String(a.email || "").trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const isProfileExcluded = (p: {
+          telegram_id?: unknown;
+          username?: unknown;
+          email?: unknown;
+          phone?: unknown;
+          is_admin?: unknown;
+        }): boolean => {
+          const email = String(p.email || "").trim().toLowerCase();
+          if (email && adminTeamEmails.has(email)) return true;
+          return isExcludedFromPublicLeaderboard(p);
+        };
+
+        const allProfiles = profilesData || [];
+        const excludedWinnerIds = new Set<number>(EXCLUDED_LEADERBOARD_IDS);
         const nameMap = new Map<number, string>();
-        profileList.forEach((p) => {
-          nameMap.set(Number(p.telegram_id), p.username || `Player_${p.telegram_id}`);
+
+        for (const p of [...allProfiles, ...(adminProfilesData || [])]) {
+          const tid = Number(p.telegram_id);
+          if (!Number.isFinite(tid)) continue;
+          if (!nameMap.has(tid)) {
+            nameMap.set(tid, p.username || `Player_${tid}`);
+          }
+          if (isProfileExcluded(p)) {
+            excludedWinnerIds.add(tid);
+          }
+        }
+
+        // Resolve any recent game winners not in top-200 profiles so admin/sarp/real names are accurate
+        const rawGames = gamesData || [];
+        const missingWinnerIds = Array.from(
+          new Set(
+            rawGames
+              .map((g) => Number(g.winner_id))
+              .filter((id) => Number.isFinite(id) && id > 0 && !nameMap.has(id)),
+          ),
+        );
+        if (missingWinnerIds.length > 0) {
+          const { data: extraWinners } = await supabase
+            .from("profiles")
+            .select("telegram_id, username, email, phone, is_admin")
+            .in("telegram_id", missingWinnerIds);
+          for (const ew of extraWinners || []) {
+            const tid = Number(ew.telegram_id);
+            nameMap.set(tid, ew.username || `Player_${tid}`);
+            if (isProfileExcluded(ew)) {
+              excludedWinnerIds.add(tid);
+            }
+          }
+        }
+
+        const eligibleProfiles = allProfiles.filter((p) => !isProfileExcluded(p));
+        const gameList = rawGames.filter((g) => {
+          const wId = Number(g.winner_id);
+          if (!Number.isFinite(wId) || excludedWinnerIds.has(wId)) return false;
+          const winnerName = nameMap.get(wId);
+          return !isProfileExcluded({
+            telegram_id: wId,
+            username: winnerName || `Player_${wId}`,
+          });
         });
 
         const winStats = new Map<
@@ -2308,26 +3059,65 @@ const createApp = () => {
           winStats.set(wId, entry);
         }
 
-        const players = profileList.map((p) => {
-          const tid = Number(p.telegram_id);
-          const stats = winStats.get(tid) || {
-            dailyWinnings: 0,
-            weeklyWinnings: 0,
-            dailyWins: 0,
-            weeklyWins: 0,
-          };
-          return {
-            telegram_id: tid,
-            username: p.username || `Player_${tid}`,
-            balance: Number(p.balance) || 0,
-            games_played: Number(p.games_played) || 0,
-            games_won: Number(p.games_won) || 0,
-            dailyWinnings: stats.dailyWinnings,
-            weeklyWinnings: stats.weeklyWinnings,
-            dailyWins: stats.dailyWins,
-            weeklyWins: stats.weeklyWins,
-          };
-        });
+        let players: Array<{
+          telegram_id: number;
+          username: string;
+          balance: number;
+          games_played: number;
+          games_won: number;
+          dailyWinnings: number;
+          weeklyWinnings: number;
+          dailyWins: number;
+          weeklyWins: number;
+        }> = [];
+
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          players = rpcRes.data
+            .filter(
+              (row: Record<string, unknown>) =>
+                !excludedWinnerIds.has(Number(row.telegram_id)) &&
+                !isProfileExcluded({
+                  telegram_id: row.telegram_id,
+                  username: row.username,
+                }),
+            )
+            .slice(0, 50)
+            .map((row: Record<string, unknown>) => {
+              const tid = Number(row.telegram_id);
+              return {
+                telegram_id: tid,
+                username: String(row.username || `Player_${tid}`),
+                balance: Number(row.balance) || 0,
+                games_played: Number(row.games_played) || 0,
+                games_won: Number(row.games_won) || 0,
+                dailyWinnings: Number(row.daily_winnings) || 0,
+                weeklyWinnings: Number(row.weekly_winnings) || 0,
+                dailyWins: Number(row.daily_wins) || 0,
+                weeklyWins: Number(row.weekly_wins) || 0,
+              };
+            });
+        } else {
+          players = eligibleProfiles.slice(0, 50).map((p) => {
+            const tid = Number(p.telegram_id);
+            const stats = winStats.get(tid) || {
+              dailyWinnings: 0,
+              weeklyWinnings: 0,
+              dailyWins: 0,
+              weeklyWins: 0,
+            };
+            return {
+              telegram_id: tid,
+              username: p.username || `Player_${tid}`,
+              balance: Number(p.balance) || 0,
+              games_played: Number(p.games_played) || 0,
+              games_won: Number(p.games_won) || 0,
+              dailyWinnings: stats.dailyWinnings,
+              weeklyWinnings: stats.weeklyWinnings,
+              dailyWins: stats.dailyWins,
+              weeklyWins: stats.weeklyWins,
+            };
+          });
+        }
 
         const recentHistory = gameList.slice(0, 15).map((g) => ({
           id: String(g.id),
@@ -2347,16 +3137,33 @@ const createApp = () => {
         });
       }
 
+      const excludedWinnerIds = new Set<number>(EXCLUDED_LEADERBOARD_IDS);
       const nameMap = new Map<number, string>();
       localProfiles.forEach((p) => {
         nameMap.set(Number(p.telegram_id), p.username || `Player_${p.telegram_id}`);
+        if (isExcludedFromPublicLeaderboard(p)) {
+          excludedWinnerIds.add(Number(p.telegram_id));
+        }
+      });
+
+      const eligibleLocalProfiles = localProfiles.filter(
+        (p) => !isExcludedFromPublicLeaderboard(p),
+      );
+      const filteredLocalGames = localGames.filter((g) => {
+        const wId = Number(g.winner_id);
+        if (!Number.isFinite(wId) || excludedWinnerIds.has(wId)) return false;
+        const winnerName = nameMap.get(wId);
+        return !isExcludedFromPublicLeaderboard({
+          telegram_id: wId,
+          username: winnerName || `Player_${wId}`,
+        });
       });
 
       const winStats = new Map<
         number,
         { dailyWinnings: number; weeklyWinnings: number; dailyWins: number; weeklyWins: number }
       >();
-      for (const g of localGames) {
+      for (const g of filteredLocalGames) {
         const wId = Number(g.winner_id);
         const createdMs = new Date(g.created_at).getTime();
         const prize = Number(g.prize_amount) || 0;
@@ -2377,7 +3184,7 @@ const createApp = () => {
         winStats.set(wId, entry);
       }
 
-      const players = localProfiles.map((p) => {
+      const players = eligibleLocalProfiles.map((p) => {
         const tid = Number(p.telegram_id);
         const stats = winStats.get(tid) || {
           dailyWinnings: 0,
@@ -2398,7 +3205,7 @@ const createApp = () => {
         };
       });
 
-      const recentHistory = localGames.slice(0, 15).map((g) => ({
+      const recentHistory = filteredLocalGames.slice(0, 15).map((g) => ({
         id: String(g.id),
         winner_id: Number(g.winner_id),
         winner_username: nameMap.get(Number(g.winner_id)) || `Player_${g.winner_id}`,
@@ -2664,25 +3471,18 @@ Current Signed-In Customer Account Context:
 - Total Games Won: ${userContext.gamesWon ?? 0}`
         : "\nCustomer is currently browsing before login (guest).";
 
-      await hydrateWithdrawalSchedule();
-      const activeWindow = getWithdrawalWindowInfo();
-      const withdrawalStatusNote =
-        activeWindow.mode === "closed"
-          ? `Withdrawals are currently CLOSED by administration (scheduled open: ${activeWindow.startLabel} to ${activeWindow.endLabel} EAT).`
-          : `Daily withdrawal hours: Open ${activeWindow.startLabel} to ${activeWindow.endLabel} EAT, Closed ${activeWindow.closedStartLabel} to ${activeWindow.closedEndLabel} EAT.`;
-
       const systemInstruction = `You are the official Customer Support AI Assistant for ETHIOLOTTORY BINGO, an Ethiopian Bingo gaming web application.
 ${langDirective}
 
 Authoritative Platform Knowledge (always give exact, truthful details):
 1. Supported Payment Providers: ONLY Telebirr (USSD *127# or Telebirr Super App) and CBE Birr (USSD *847# or CBE Birr App). Kacha, E-Birr, and M-Pesa are NOT supported.
 2. Official Deposit / Payout Phone Number: 0950842537.
-3. Deposit Rules: Minimum deposit is 30 ETB. After sending via Telebirr or CBE Birr to 0950842537, submit the amount and Transaction Ref ID in Wallet -> Deposit. If delayed, upload receipt screenshot in Payment Proof.
-4. Withdrawal Rules: Minimum withdrawal is 100 ETB. ${withdrawalStatusNote} Withdrawals are sent to the player's registered verified phone number via Telebirr or CBE Birr.
+3. Deposit Rules: Minimum deposit is ${APP_CONFIG.WALLET.MIN_DEPOSIT_ETB} ETB and maximum deposit is ${APP_CONFIG.WALLET.MAX_DEPOSIT_ETB.toLocaleString()} ETB. After sending via Telebirr or CBE Birr to 0950842537, submit the amount and Transaction Ref ID in Wallet -> Deposit. If delayed, upload receipt screenshot in Payment Proof.
+4. Withdrawal Rules: Minimum withdrawal is ${APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB} ETB and maximum withdrawal is ${APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB.toLocaleString()} ETB. Daily withdrawal hours: ${getWithdrawalWindowInfo().windowLabel}. Withdrawals are sent to the player's registered verified phone number via Telebirr or CBE Birr.
 5. Bonus & Withdrawal Unlock Rule:
-   - New Users receive 25 ETB welcome bonus on registration.
-   - Invite / Referral Bonus: Every registered user gets a unique 5-digit ID and invite link (?ref=ID). When an invited friend enters that 5-digit ID or joins via the invite link, BOTH receive 15 ETB invite bonus.
-   - Withdrawal Rule for Bonus Players: To withdraw winnings, players MUST make a deposit (at least 30 ETB) AND win at least 2 games AFTER their deposit.
+   - New Users receive ${APP_CONFIG.BONUS.NEW_USER_ETB} ETB welcome bonus on registration.
+   - Invite / Referral Bonus: Every registered user gets a unique 5-digit ID and invite link (?ref=ID). When an invited friend enters that 5-digit ID or joins via the invite link, BOTH receive ${APP_CONFIG.BONUS.INVITE_BONUS_ETB} ETB invite bonus.
+   - Withdrawal Rule for Bonus Players: To withdraw winnings, players MUST make a deposit (at least ${APP_CONFIG.WALLET.MIN_DEPOSIT_ETB} ETB) AND win at least 2 games AFTER their deposit.
 6. P2P Balance Transfer: Minimum 100 ETB, 5% service fee. Enter recipient's username OR their verified/registered Ethiopian phone number (+251... or 09...) and tap Verify before sending.
 7. Synchronized 59-Second Bingo Rounds:
    - Every 59 seconds (1-minute cycle), a synchronized countdown runs for all players in the lobby.
@@ -2760,7 +3560,7 @@ Guidelines:
       const response = await callWithRetry(() =>
         ai.models.generateContent({
           model: "gemini-4-hydrogen",
-          contents: `Create a viral social media promo post for ETHIOLOTTORY BINGO based on: "${topic.trim()}". Mention Telebirr/CBE Birr instant payouts, 25 ETB welcome bonus, and 15 ETB invite rewards. ${langNote}`,
+          contents: `Create a viral social media promo post for ETHIOLOTTORY BINGO based on: "${topic.trim()}". Mention Telebirr/CBE Birr instant payouts, ${APP_CONFIG.BONUS.NEW_USER_ETB} ETB welcome bonus, and ${APP_CONFIG.BONUS.INVITE_BONUS_ETB} ETB invite rewards. ${langNote}`,
           config: {
             systemInstruction:
               "You are a creative social media strategist for ETHIOLOTTORY BINGO in Ethiopia. Write energetic, accurate promotional posts.",
@@ -2816,6 +3616,16 @@ Guidelines:
 
       const numericUserId = Number(userId) || 0;
       const cleanProvider = (provider || "telebirr").trim();
+      const numericProofAmount = Number(amount) || 0;
+      if (
+        numericProofAmount > 0 &&
+        (numericProofAmount < APP_CONFIG.WALLET.MIN_DEPOSIT_ETB ||
+          numericProofAmount > APP_CONFIG.WALLET.MAX_DEPOSIT_ETB)
+      ) {
+        return res.status(400).json({
+          error: `Deposit amount must be between ${APP_CONFIG.WALLET.MIN_DEPOSIT_ETB} and ${APP_CONFIG.WALLET.MAX_DEPOSIT_ETB.toLocaleString()} ETB`,
+        });
+      }
       const createdAt = new Date().toISOString();
 
       if (supabase) {
@@ -2860,70 +3670,16 @@ Guidelines:
     }
   });
 
-  const SCHEDULE_FILE = path.join(os.tmpdir(), "ethiolottory-withdrawal-schedule.json");
-  let lastScheduleHydrateMs = 0;
-
-  const hydrateWithdrawalSchedule = async (force = false) => {
-    const nowMs = Date.now();
-    if (!force && nowMs - lastScheduleHydrateMs < 10_000) return;
-    lastScheduleHydrateMs = nowMs;
-
-    try {
-      if (supabase) {
-        const { data } = await supabase
-          .from("admin_audit_logs")
-          .select("details, created_at, actor_email")
-          .eq("action", "settings.withdrawal_schedule")
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-        if (data?.details && typeof data.details === "object") {
-          const d = data.details as Record<string, unknown>;
-          setWithdrawalScheduleConfig({
-            mode: d.mode === "closed" ? "closed" : "scheduled",
-            startHour: typeof d.startHour === "number" ? d.startHour : undefined,
-            startMinute: typeof d.startMinute === "number" ? d.startMinute : undefined,
-            endHour: typeof d.endHour === "number" ? d.endHour : undefined,
-            endMinute: typeof d.endMinute === "number" ? d.endMinute : undefined,
-            timezone: typeof d.timezone === "string" ? d.timezone : undefined,
-            updatedAt: data.created_at || undefined,
-            updatedBy: data.actor_email || undefined,
-          });
-          return;
-        }
-      } else if (fs.existsSync(SCHEDULE_FILE)) {
-        const raw = fs.readFileSync(SCHEDULE_FILE, "utf8");
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        setWithdrawalScheduleConfig({
-          mode: parsed.mode === "closed" ? "closed" : "scheduled",
-          startHour: typeof parsed.startHour === "number" ? parsed.startHour : undefined,
-          startMinute: typeof parsed.startMinute === "number" ? parsed.startMinute : undefined,
-          endHour: typeof parsed.endHour === "number" ? parsed.endHour : undefined,
-          endMinute: typeof parsed.endMinute === "number" ? parsed.endMinute : undefined,
-          timezone: typeof parsed.timezone === "string" ? parsed.timezone : undefined,
-          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
-          updatedBy: typeof parsed.updatedBy === "string" ? parsed.updatedBy : undefined,
-        });
-      }
-    } catch {
-      // Non-fatal fallback to active memory/config defaults
-    }
-  };
-
-  // Authoritative Withdrawal Window Status
-  app.get("/api/wallet/withdrawal-window", async (_req: Request, res: Response) => {
-    await hydrateWithdrawalSchedule();
+  // Public Withdrawal Window Status (synced to configured EAT schedule: closed 8 PM - 8 AM default)
+  app.get("/api/wallet/withdrawal-window", (_req: Request, res: Response) => {
     return res.status(200).json({
       withdrawalWindow: getWithdrawalWindowInfo(),
-      serverTime: new Date().toISOString(),
     });
   });
 
   // Authoritative Player State, Transactions & Payment Proofs Sync (uses service-role Supabase or local fallback)
   app.get("/api/player/sync/:userId", async (req: Request, res: Response) => {
     try {
-      await hydrateWithdrawalSchedule();
       const numericUserId = Number(req.params.userId);
       if (!numericUserId || Number.isNaN(numericUserId) || numericUserId <= 0) {
         return res.status(400).json({ error: "Valid userId is required" });
@@ -3146,10 +3902,11 @@ Guidelines:
         .sort((a, b) => b.roundNumber - a.roundNumber)
         .slice(0, 10)
         .map((r) => {
-          const intervalMs = r.players.some((p) => p.mode === "mini") ? 1500 : 2000;
+          const primaryMode = r.classic.playerCount > 0 ? r.classic : r.mini;
+          const intervalMs = primaryMode.mode === "mini" ? 1500 : 2000;
           const elapsedMs = Math.max(0, Date.now() - r.startedAt);
           const calledCount = Math.min(
-            r.classicDrawOrder.length,
+            primaryMode.drawOrder.length,
             Math.floor(elapsedMs / intervalMs) + 1,
           );
           const modes = Array.from(new Set(r.players.map((p) => p.mode)));
@@ -3208,6 +3965,9 @@ const isDirectRun =
 
 if (isDirectRun) {
   const start = async () => {
+    if (!isVercel && supabase) {
+      await clearLobbyStakes();
+    }
     if (!isProd && !isVercel) {
       const vitePkg = "vite";
       const { createServer: createViteServer } = (await import(

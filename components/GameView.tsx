@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { Language, User } from "../types";
-import { APP_CONFIG, isAuthorizedAdminOrOwner } from "../config";
+import { APP_CONFIG } from "../config";
 import { generateCard, generateMiniCard } from "../services/constants";
-import { buildManagedDrawOrder } from "../lib/bingoCards";
+import { buildFairDrawOrder, findCompletedCardsFromDrawn } from "../lib/bingoCards";
 import { soundEngine } from "../services/soundEngine";
 import { createTranslator } from "../services/i18n";
 import { safeReadJson } from "../lib/safeJson";
@@ -47,15 +47,13 @@ const GameView: React.FC<GameViewProps> = ({
   const [serverStakePool, setServerStakePool] = useState(
     Math.max(betAmount * 2, cardIds.length * betAmount),
   );
+  const [falseBingoNotice, setFalseBingoNotice] = useState(false);
   const completedRef = useRef(false);
   const prevDrawnCountRef = useRef(0);
   const prevWinningCountRef = useRef(0);
   const prevGameStateRef = useRef<"matchmaking" | "playing" | "finished">(
     roundNumber ? "playing" : "matchmaking",
   );
-  const isAdminPlayer =
-    isAuthorizedAdminOrOwner(user.email, user.phone || user.mobile) ||
-    Boolean(user.isAdmin);
 
   useEffect(() => {
     isAutoPlayRef.current = isAutoPlay;
@@ -195,74 +193,49 @@ const GameView: React.FC<GameViewProps> = ({
   const handleCallBingo = useCallback(
     async (winners?: number[]) => {
       if (completedRef.current) return;
-      if (callInterval.current) clearInterval(callInterval.current);
+      if (cardIds.length === 0) return;
+
+      const serverVerified = findCompletedCardsFromDrawn(
+        cardIds,
+        mode,
+        drawnNumbersRef.current,
+      ).map((m) => m.cardId);
+
+      const candidateWinners =
+        Array.isArray(winners) && winners.length > 0
+          ? winners.filter((id) => cardIds.includes(id) && serverVerified.includes(id))
+          : cardIds.filter((id) => {
+              const validMarks = new Set(
+                [...(markedByCardRef.current[id] || [])].filter(
+                  (n) => n === 0 || drawnNumbersRef.current.includes(n),
+                ),
+              );
+              return checkWinForCard(id, validMarks);
+            });
 
       const actualWinners =
-        (Array.isArray(winners) ? winners : null) ||
-        cardIds.filter((id) => {
-          const validMarks = new Set(
-            [...markedByCardRef.current[id]].filter(
-              (n) => n === 0 || drawnNumbersRef.current.includes(n),
-            ),
-          );
-          return checkWinForCard(id, validMarks);
-        });
+        candidateWinners.length > 0 ? candidateWinners : [];
       const isActuallyWinning = actualWinners.length > 0;
 
       if (!isActuallyWinning) {
-        completedRef.current = true;
-        setWinnings(0);
-        setWinningCardIds([]);
-        setWinner("HOUSE (FALSE BINGO)");
-        setGameState("finished");
+        setFalseBingoNotice(true);
+        window.setTimeout(() => setFalseBingoNotice(false), 2500);
         return;
       }
 
+      if (callInterval.current) clearInterval(callInterval.current);
       completedRef.current = true;
-      const totalStake = Math.max(betAmount * 2, serverStakePool || betAmount * 2);
+
+      const totalStake = Math.max(betAmount, serverStakePool || cardIds.length * betAmount);
       const winnersCount = actualWinners.length;
-      const totalWinPool = Math.floor(
+      const estimatedWinPool = Math.floor(
         totalStake * (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT),
       );
-      const winAmountPerCard = Math.floor(totalWinPool / (winnersCount || 1));
-      const totalWinnings = winnersCount * winAmountPerCard;
 
-      if (!isAdminPlayer) {
-        try {
-          const res = await fetch("/api/game/complete", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              roundNumber,
-              winnerId: user.telegram_id || user.id,
-              winnerUsername: user.username,
-              prizeAmount: totalWinnings,
-              cardId: actualWinners[0] || cardIds[0],
-              winningCardIds: actualWinners,
-              mode,
-              calledNumbers: drawnNumbersRef.current,
-              winNumbers:
-                actualWinners.length > 0
-                  ? Array.from(markedByCardRef.current[actualWinners[0]])
-                  : [],
-              itemCount: serverPlayerCount,
-            }),
-          });
-          const errData = await safeReadJson<{
-            winningCardIds?: number[];
-            winner?: string;
-          }>(res);
-          setWinnings(0);
-          setWinningCardIds(errData.winningCardIds || []);
-          setWinner(errData.winner || "HOUSE (NO WINNER)");
-        } catch {
-          setWinnings(0);
-          setWinningCardIds([]);
-          setWinner("HOUSE (NO WINNER)");
-        }
-        setGameState("finished");
-        return;
-      }
+      let finalPrize = estimatedWinPool;
+      let finalWinningCards = actualWinners;
+      let finalWinnerLabel =
+        winnersCount > 1 ? `${user.username} (${winnersCount})` : user.username;
 
       try {
         const res = await fetch("/api/game/complete", {
@@ -272,45 +245,70 @@ const GameView: React.FC<GameViewProps> = ({
             roundNumber,
             winnerId: user.telegram_id || user.id,
             winnerUsername: user.username,
-            prizeAmount: totalWinnings,
+            prizeAmount: estimatedWinPool,
             cardId: actualWinners[0] || cardIds[0],
             winningCardIds: actualWinners,
             mode,
             calledNumbers: drawnNumbersRef.current,
             winNumbers:
               actualWinners.length > 0
-                ? Array.from(markedByCardRef.current[actualWinners[0]])
+                ? Array.from(markedByCardRef.current[actualWinners[0]] || [])
                 : [],
             itemCount: serverPlayerCount,
           }),
         });
 
-        if (!res.ok) {
-          const conflictData = await safeReadJson<{
-            winningCardIds?: number[];
-            winner?: string;
-          }>(res);
-          setWinnings(0);
-          setWinningCardIds(conflictData.winningCardIds || []);
-          setWinner(conflictData.winner || "HOUSE (NO WINNER)");
-          setGameState("finished");
+        const resData = await safeReadJson<{
+          success?: boolean;
+          winner?: string;
+          winningCardIds?: number[];
+          prizeAmount?: number;
+          falseBingo?: boolean;
+        }>(res);
+
+        if (res.status === 400 && resData.falseBingo) {
+          completedRef.current = false;
+          setFalseBingoNotice(true);
+          window.setTimeout(() => setFalseBingoNotice(false), 2500);
           return;
+        }
+
+        if (!res.ok) {
+          if (resData.winner) {
+            setWinnings(0);
+            setWinningCardIds(resData.winningCardIds || []);
+            setWinner(resData.winner);
+            setGameState("finished");
+          } else {
+            completedRef.current = false;
+          }
+          return;
+        }
+
+        if (typeof resData.prizeAmount === "number" && resData.prizeAmount >= 0) {
+          finalPrize = resData.prizeAmount;
+        }
+        if (Array.isArray(resData.winningCardIds) && resData.winningCardIds.length > 0) {
+          finalWinningCards = resData.winningCardIds;
+        }
+        if (resData.winner) {
+          finalWinnerLabel = resData.winner;
         }
       } catch (err) {
         console.error("Failed to record game completion:", err);
+        if (roundNumber) {
+          completedRef.current = false;
+          return;
+        }
       }
 
-      setWinnings(totalWinnings);
-      setWinningCardIds(actualWinners);
-      setWinner(
-        winnersCount > 1
-          ? `${user.username} (${winnersCount})`
-          : user.username,
-      );
+      setWinnings(finalPrize);
+      setWinningCardIds(finalWinningCards);
+      setWinner(finalWinnerLabel);
 
       setUser((prev) => ({
         ...prev,
-        balance: prev.balance + totalWinnings,
+        balance: prev.balance + finalPrize,
         games_won: prev.games_won + 1,
         games_won_after_deposit: user.has_deposited
           ? (prev.games_won_after_deposit || 0) + 1
@@ -322,7 +320,6 @@ const GameView: React.FC<GameViewProps> = ({
       betAmount,
       cardIds,
       checkWinForCard,
-      isAdminPlayer,
       mode,
       roundNumber,
       serverPlayerCount,
@@ -405,10 +402,11 @@ const GameView: React.FC<GameViewProps> = ({
           const data = await safeReadJson<{
             playerCount?: number;
             totalStakePool?: number;
+            prizeAmount?: number;
             drawnNumbers?: number[];
             status?: string;
-            winnerId?: number | string;
-            winner?: string;
+            winnerId?: number | string | null;
+            winner?: string | null;
             winningCardIds?: number[];
           }>(res);
           if (cancelled) return;
@@ -439,21 +437,29 @@ const GameView: React.FC<GameViewProps> = ({
             }
           }
 
-          if (data.status === "finished" && data.winner && !completedRef.current) {
+          if (data.status === "finished" && !completedRef.current) {
             completedRef.current = true;
+            if (!data.winner) {
+              setWinnings(0);
+              setWinningCardIds([]);
+              setWinner(null);
+              setGameState("finished");
+              return;
+            }
+
             const currentUserId = user.telegram_id || user.id;
             const syncedIsSelf =
               (data.winnerId != null &&
                 String(data.winnerId) === String(currentUserId)) ||
               data.winner === user.username;
             const effectiveStake = Math.max(
-              betAmount * 2,
-              Number(data.totalStakePool) || serverStakePool || betAmount * 2,
+              betAmount,
+              Number(data.totalStakePool) || serverStakePool || cardIds.length * betAmount,
             );
             const syncedWinnings = syncedIsSelf
-              ? Math.floor(
-                  effectiveStake * (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT),
-                )
+              ? typeof data.prizeAmount === "number" && data.prizeAmount >= 0
+                ? data.prizeAmount
+                : Math.floor(effectiveStake * (1 - APP_CONFIG.GAME.HOUSE_FEE_PERCENT))
               : 0;
 
             setWinner(data.winner);
@@ -461,6 +467,16 @@ const GameView: React.FC<GameViewProps> = ({
               Array.isArray(data.winningCardIds) ? data.winningCardIds : [],
             );
             setWinnings(syncedWinnings);
+            if (syncedIsSelf && syncedWinnings > 0) {
+              setUser((prev) => ({
+                ...prev,
+                balance: prev.balance + syncedWinnings,
+                games_won: prev.games_won + 1,
+                games_won_after_deposit: user.has_deposited
+                  ? (prev.games_won_after_deposit || 0) + 1
+                  : prev.games_won_after_deposit,
+              }));
+            }
             setGameState("finished");
           }
         } catch {
@@ -476,13 +492,12 @@ const GameView: React.FC<GameViewProps> = ({
       };
     }
 
-    const managed = buildManagedDrawOrder(
-      mode,
-      isAdminPlayer ? cardIds : [],
-      isAdminPlayer ? [] : cardIds,
-    );
-    const shuffled = managed.drawOrder;
-    const drawLimit = Math.min(shuffled.length, managed.maxDrawCount);
+    // Offline / local fallback: no stakes = no draw / no winner
+    if (cardIds.length === 0) {
+      return;
+    }
+
+    const shuffled = buildFairDrawOrder(mode);
     let idx = 0;
 
     const intervalMs =
@@ -500,12 +515,16 @@ const GameView: React.FC<GameViewProps> = ({
         return;
       }
 
-      if (idx >= drawLimit) {
+      if (idx >= shuffled.length) {
         if (callInterval.current) clearInterval(callInterval.current);
-        setWinnings(0);
-        setWinningCardIds([]);
-        setGameState("finished");
-        setWinner("HOUSE (NO WINNER)");
+        const completed = findCompletedCardsFromDrawn(
+          cardIds,
+          mode,
+          drawnNumbersRef.current,
+        ).map((m) => m.cardId);
+        if (completed.length > 0) {
+          void handleCallBingo(completed);
+        }
         return;
       }
 
@@ -535,7 +554,8 @@ const GameView: React.FC<GameViewProps> = ({
     roundNumber,
     betAmount,
     serverStakePool,
-    isAdminPlayer,
+    setUser,
+    user.has_deposited,
     user.id,
     user.telegram_id,
     user.username,
@@ -782,6 +802,11 @@ const GameView: React.FC<GameViewProps> = ({
           </div>
 
           <div className="mt-10 px-3 flex flex-col gap-4">
+            {falseBingoNotice && (
+              <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs font-bold uppercase tracking-wider text-center py-2.5 px-4 rounded-2xl">
+                {t("noWin")}
+              </div>
+            )}
             <button
               onClick={() => handleCallBingo()}
               disabled={isAutoPlay && isAnyWinning}

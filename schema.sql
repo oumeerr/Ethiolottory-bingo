@@ -76,9 +76,11 @@ CREATE TABLE ai_logs (
 
 -- Current Round Stakes
 CREATE TABLE current_stakes (
-  card_id INT PRIMARY KEY,
+  card_id INT,
+  bet_amount INT DEFAULT 50,
   user_id BIGINT REFERENCES profiles(telegram_id),
-  staked_at TIMESTAMPTZ DEFAULT NOW()
+  staked_at TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (card_id, bet_amount)
 );
 
 -- RPC for incrementing balance directly

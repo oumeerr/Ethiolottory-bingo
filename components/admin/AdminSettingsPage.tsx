@@ -38,8 +38,8 @@ const AdminSettingsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const [schedMode, setSchedMode] = useState<"scheduled" | "closed">("scheduled");
-  const [schedStartTime, setSchedStartTime] = useState("09:00");
-  const [schedEndTime, setSchedEndTime] = useState("21:00");
+  const [schedStartTime, setSchedStartTime] = useState("08:00");
+  const [schedEndTime, setSchedEndTime] = useState("20:00");
   const [savingSchedule, setSavingSchedule] = useState(false);
 
   const loadSettings = useCallback(async () => {
@@ -425,13 +425,13 @@ const AdminSettingsPage: React.FC = () => {
                   disabled={savingSchedule}
                   onClick={() => {
                     setSchedMode("scheduled");
-                    setSchedStartTime("09:00");
-                    setSchedEndTime("21:00");
-                    void handleSaveSchedule("scheduled", "09:00", "21:00");
+                    setSchedStartTime("08:00");
+                    setSchedEndTime("20:00");
+                    void handleSaveSchedule("scheduled", "08:00", "20:00");
                   }}
                   className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0A1628] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold hover:border-yellow-400"
                 >
-                  Open 9:00 AM – 9:00 PM (Close 9 PM – 9 AM)
+                  Open 8:00 AM – 8:00 PM (Close 8 PM – 8 AM)
                 </button>
                 <button
                   type="button"
@@ -470,10 +470,13 @@ const AdminSettingsPage: React.FC = () => {
               </div>
               <div>
                 <div className="text-slate-500 dark:text-slate-400">
-                  Min Deposit / Withdrawal
+                  Deposit / Withdrawal Limits
                 </div>
                 <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {data.platformRules.minDepositEtb} / {data.platformRules.minWithdrawalEtb} ETB
+                  {data.platformRules.minDepositEtb}–
+                  {(data.platformRules.maxDepositEtb ?? 5000).toLocaleString()} /{" "}
+                  {data.platformRules.minWithdrawalEtb}–
+                  {(data.platformRules.maxWithdrawalEtb ?? 10000).toLocaleString()} ETB
                 </div>
               </div>
               <div>

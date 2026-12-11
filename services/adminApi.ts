@@ -156,6 +156,8 @@ export async function fetchAdminUsers(params: {
   status?: string;
   verified?: string;
   deposited?: string;
+  sortBy?: string;
+  sortOrder?: string;
   page?: number;
   pageSize?: number;
 }): Promise<PaginatedResponse<AdminUserRecord>> {
@@ -164,6 +166,8 @@ export async function fetchAdminUsers(params: {
   if (params.status) qs.set("status", params.status);
   if (params.verified) qs.set("verified", params.verified);
   if (params.deposited) qs.set("deposited", params.deposited);
+  if (params.sortBy) qs.set("sortBy", params.sortBy);
+  if (params.sortOrder) qs.set("sortOrder", params.sortOrder);
   if (params.page) qs.set("page", String(params.page));
   if (params.pageSize) qs.set("pageSize", String(params.pageSize));
   return adminFetch(`/api/admin/users?${qs.toString()}`);
@@ -181,10 +185,32 @@ export async function updateAdminUser(
     mark_deposited?: boolean;
     adjustment_note?: string;
   },
-): Promise<{ success: boolean; newBalance?: number; newBonusBalance?: number }> {
+): Promise<{
+  success: boolean;
+  newBalance?: number;
+  newBonusBalance?: number;
+  phone_verified?: boolean;
+  has_deposited?: boolean;
+}> {
   return adminFetch(`/api/admin/users/${telegramId}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function setAdminUserVerification(
+  telegramId: number,
+  verified: boolean,
+  note?: string,
+): Promise<{
+  success: boolean;
+  telegram_id: number;
+  phone_verified: boolean;
+  has_deposited: boolean;
+}> {
+  return adminFetch(`/api/admin/users/${telegramId}/verification`, {
+    method: "PATCH",
+    body: JSON.stringify({ verified, note }),
   });
 }
 

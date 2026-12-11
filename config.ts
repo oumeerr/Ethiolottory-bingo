@@ -53,10 +53,13 @@ export const APP_CONFIG = {
     TOTAL_CARDS_AVAILABLE: 400,
   },
   WALLET: {
-    WITHDRAWAL_START_HOUR: 9,  // 9:00 AM EAT (opens)
-    WITHDRAWAL_END_HOUR: 21,   // 9:00 PM EAT (closes; closed 9:00 PM - 9:00 AM)
+    WITHDRAWAL_START_HOUR: 8,  // 8:00 AM EAT (opens)
+    WITHDRAWAL_END_HOUR: 20,   // 8:00 PM EAT (closes; closed 8:00 PM - 8:00 AM)
     WITHDRAWAL_TIMEZONE: "Africa/Addis_Ababa",
-    MIN_WITHDRAWAL_ETB: 100,
+    MIN_DEPOSIT_ETB: 100,
+    MAX_DEPOSIT_ETB: 5000,
+    MIN_WITHDRAWAL_ETB: 200,
+    MAX_WITHDRAWAL_ETB: 10000,
     DEPOSIT_PHONES: {
       STANDARD: ["0950842537"], // Telebirr & CBE Birr
     },
@@ -67,9 +70,9 @@ export const APP_CONFIG = {
     INVITE_BASE_URL: "https://ethiolottory-bingo-829991465529.europe-west2.run.app",
   },
   BONUS: {
-    NEW_USER_ETB: 25,
-    INVITE_BONUS_ETB: 15,
-    MIN_WINS_AFTER_DEPOSIT: 2,
+    NEW_USER_ETB: 20,
+    INVITE_BONUS_ETB: 3,
+    MIN_WINS_AFTER_DEPOSIT: 3,
   },
   PRIZE: {
     WEEKLY_POOL_ETB: 10000,

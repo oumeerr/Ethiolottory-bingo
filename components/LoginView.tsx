@@ -25,7 +25,7 @@ const LoginView: React.FC<LoginViewProps> = ({
   const langOptions = [Language.ENGLISH, Language.AMHARIC, Language.OROMOO];
 
   const [mode, setMode] = useState<AuthMode>("login");
-  const [regMethod, setRegMethod] = useState<"phone" | "email">("phone");
+  const [regMethod, setRegMethod] = useState<"phone" | "both">("phone");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -137,27 +137,21 @@ const LoginView: React.FC<LoginViewProps> = ({
     const hasValidPhone = /^[79]\d{8}$/.test(phone);
     const hasValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
 
-    if (regMethod === "phone" && !hasValidPhone) {
-      setError(t("providePhoneOrEmailError"));
+    if (!hasValidPhone) {
+      setError(t("phoneRequiredError"));
       setLoading(false);
       return;
     }
 
-    if (regMethod === "email" && !hasValidEmail) {
-      setError(t("providePhoneOrEmailError"));
-      setLoading(false);
-      return;
-    }
-
-    if (regMethod === "email" && phone.length > 0 && !hasValidPhone) {
-      setError(t("providePhoneOrEmailError"));
+    if (regMethod === "both" && !hasValidEmail) {
+      setError(t("validEmailRequiredError"));
       setLoading(false);
       return;
     }
 
     try {
-      const phonePayload = hasValidPhone ? `+251${phone}` : undefined;
-      const emailPayload = regMethod === "email" ? cleanEmail : undefined;
+      const phonePayload = `+251${phone}`;
+      const emailPayload = regMethod === "both" ? cleanEmail : undefined;
 
       const regRes = await fetch("/api/auth/register", {
         method: "POST",
@@ -494,7 +488,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                   </span>
                 </div>
 
-                {/* Phone OR Email Toggle */}
+                {/* Phone Only OR Phone + Email Toggle */}
                 <div className="grid grid-cols-2 gap-1.5 bg-[#0d1b2a]/70 p-1 rounded-2xl border border-white/10">
                   <button
                     type="button"
@@ -510,83 +504,62 @@ const LoginView: React.FC<LoginViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setRegMethod("email"); setError(null); }}
+                    onClick={() => { setRegMethod("both"); setError(null); }}
                     className={`py-2.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
-                      regMethod === "email"
+                      regMethod === "both"
                         ? "bg-hb-gold text-hb-blueblack shadow"
                         : "text-hb-muted hover:text-white"
                     }`}
                   >
                     <Mail className="w-3.5 h-3.5" />
-                    {t("registerWithEmail")}
+                    {t("registerWithBoth")}
                   </button>
                 </div>
 
-                {regMethod === "phone" ? (
-                  <div className="space-y-1.5 text-left">
-                    <div className="flex items-center justify-between px-1">
-                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest">
-                        {t("phoneNumberPrefixLabel")}
-                      </label>
-                      <span className="text-[9px] font-bold text-emerald-400">
-                        {t("savedToAccountNotice")}
-                      </span>
+                <div className="space-y-1.5 text-left">
+                  <div className="flex items-center justify-between px-1">
+                    <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest">
+                      {t("phoneNumberPrefixLabel")} *
+                    </label>
+                    <span className="text-[9px] font-bold text-emerald-400">
+                      {t("savedToAccountNotice")}
+                    </span>
+                  </div>
+                  <div className="relative group">
+                    <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
+                      +251
                     </div>
+                    <input
+                      type="tel"
+                      required
+                      maxLength={13}
+                      value={phone}
+                      onChange={(e) => handlePhoneDigitsChange(e.target.value)}
+                      placeholder="912345678"
+                      className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
+                    />
+                  </div>
+                </div>
+
+                {regMethod === "both" && (
+                  <div className="space-y-1.5 text-left">
+                    <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
+                      {t("emailAddressLabel")} *
+                    </label>
                     <div className="relative group">
-                      <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
-                        +251
+                      <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-muted group-focus-within:text-hb-gold transition-colors">
+                        <Mail className="w-4 h-4" />
                       </div>
                       <input
-                        type="tel"
+                        type="email"
                         required
-                        maxLength={13}
-                        value={phone}
-                        onChange={(e) => handlePhoneDigitsChange(e.target.value)}
-                        placeholder="912345678"
-                        className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder={t("emailPlaceholder")}
+                        className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-12 pr-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
                       />
                     </div>
                   </div>
-                ) : (
-                  <>
-                    <div className="space-y-1.5 text-left">
-                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                        {t("emailAddressLabel")}
-                      </label>
-                      <div className="relative group">
-                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-muted group-focus-within:text-hb-gold transition-colors">
-                          <Mail className="w-4 h-4" />
-                        </div>
-                        <input
-                          type="email"
-                          required
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder={t("emailPlaceholder")}
-                          className="w-full h-14 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-12 pr-4 text-sm text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5 text-left">
-                      <label className="text-[10px] uppercase font-black text-hb-muted tracking-widest ml-1">
-                        {t("optionalPhoneSaveLabel")}
-                      </label>
-                      <div className="relative group">
-                        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-hb-gold font-bold text-sm">
-                          +251
-                        </div>
-                        <input
-                          type="tel"
-                          maxLength={13}
-                          value={phone}
-                          onChange={(e) => handlePhoneDigitsChange(e.target.value)}
-                          placeholder="912345678"
-                          className="w-full h-12 bg-[#0d1b2a] border border-white/10 rounded-2xl pl-16 pr-4 text-sm font-bold text-white placeholder:text-hb-muted/40 focus:border-hb-gold/50 focus:ring-1 focus:ring-hb-gold/50 transition-all outline-none"
-                        />
-                      </div>
-                    </div>
-                  </>
                 )}
 
                 <div className="space-y-1.5 text-left">
@@ -781,7 +754,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     username: "DemoPlayer",
                     phone: "+251911223344",
                     balance: 250,
-                    bonus_balance: 25,
+                    bonus_balance: APP_CONFIG.BONUS.NEW_USER_ETB,
                     games_played: 0,
                     games_won: 0,
                     games_won_after_deposit: 0,

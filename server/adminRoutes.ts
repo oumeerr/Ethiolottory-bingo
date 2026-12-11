@@ -1051,7 +1051,21 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
 
   // Helper loaders (Supabase Live vs Local Demo)
   const loadUsers = async (): Promise<AdminUserRecord[]> => {
+    const depositSumMap = new Map<number, number>();
     if (ctx.supabase) {
+      const { data: txData } = await ctx.supabase
+        .from("transactions")
+        .select("user_id, amount, type, status")
+        .eq("type", "deposit")
+        .eq("status", "completed");
+      if (txData) {
+        txData.forEach((t) => {
+          const uid = Number(t.user_id);
+          const amt = Number(t.amount) || 0;
+          depositSumMap.set(uid, (depositSumMap.get(uid) || 0) + amt);
+        });
+      }
+
       const { data, error } = await ctx.supabase
         .from("profiles")
         .select(
@@ -1069,45 +1083,63 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         }
       });
 
-      return rows.map((r) => ({
-        id: String(r.id),
-        telegram_id: Number(r.telegram_id),
-        referral_id: String(r.telegram_id),
-        username: r.username || `Player_${r.telegram_id}`,
-        phone: r.phone || "",
-        balance: Number(r.balance) || 0,
-        bonus_balance: Number(r.bonus_balance) || 0,
-        games_played: Number(r.games_played) || 0,
-        games_won: Number(r.games_won) || 0,
-        games_won_after_deposit: Number(r.games_won_after_deposit) || 0,
-        has_deposited: Boolean(r.has_deposited),
-        referrals_count: refCounts.get(Number(r.telegram_id)) || 0,
-        referrer_id: r.referrer_id ? Number(r.referrer_id) : null,
-        phone_verified: Boolean(r.phone_verified ?? Boolean(r.phone)),
-        account_status:
-          (r.account_status as "active" | "suspended" | "flagged") || "active",
-        created_at: r.created_at || new Date().toISOString(),
-      }));
+      return rows.map((r) => {
+        const uid = Number(r.telegram_id);
+        const calcDeposit = depositSumMap.get(uid) || (r.has_deposited ? 500 : 0);
+        return {
+          id: String(r.id),
+          telegram_id: uid,
+          referral_id: String(uid),
+          username: r.username || `Player_${uid}`,
+          phone: r.phone || "",
+          balance: Number(r.balance) || 0,
+          bonus_balance: Number(r.bonus_balance) || 0,
+          games_played: Number(r.games_played) || 0,
+          games_won: Number(r.games_won) || 0,
+          games_won_after_deposit: Number(r.games_won_after_deposit) || 0,
+          has_deposited: Boolean(r.has_deposited),
+          referrals_count: refCounts.get(uid) || 0,
+          referrer_id: r.referrer_id ? Number(r.referrer_id) : null,
+          phone_verified: Boolean(r.phone_verified ?? Boolean(r.phone)),
+          total_deposit: calcDeposit,
+          account_status:
+            (r.account_status as "active" | "suspended" | "flagged") || "active",
+          created_at: r.created_at || new Date().toISOString(),
+        };
+      });
     }
 
-    return ctx.localProfiles.map((p) => ({
-      id: p.id,
-      telegram_id: p.telegram_id,
-      referral_id: p.referral_id || String(p.telegram_id),
-      username: p.username,
-      phone: p.phone,
-      balance: Number(p.balance) || 0,
-      bonus_balance: Number(p.bonus_balance) || 0,
-      games_played: Number(p.games_played) || 0,
-      games_won: Number(p.games_won) || 0,
-      games_won_after_deposit: Number(p.games_won_after_deposit) || 0,
-      has_deposited: Boolean(p.has_deposited),
-      referrals_count: Number(p.referrals_count) || 0,
-      referrer_id: p.referrer_id ?? null,
-      phone_verified: p.phone_verified ?? true,
-      account_status: p.account_status || "active",
-      created_at: p.created_at || new Date(Date.now() - 86_400_000).toISOString(),
-    }));
+    ctx.localTransactions.forEach((t) => {
+      if (String(t.type) === "deposit" && String(t.status) === "completed") {
+        const uid = Number(t.user_id);
+        const amt = Number(t.amount) || 0;
+        depositSumMap.set(uid, (depositSumMap.get(uid) || 0) + amt);
+      }
+    });
+
+    return ctx.localProfiles.map((p) => {
+      const uid = Number(p.telegram_id);
+      const calcDeposit = depositSumMap.get(uid) || (p.has_deposited ? 500 : 0);
+      return {
+        id: p.id,
+        telegram_id: uid,
+        referral_id: p.referral_id || String(uid),
+        username: p.username,
+        phone: p.phone,
+        balance: Number(p.balance) || 0,
+        bonus_balance: Number(p.bonus_balance) || 0,
+        games_played: Number(p.games_played) || 0,
+        games_won: Number(p.games_won) || 0,
+        games_won_after_deposit: Number(p.games_won_after_deposit) || 0,
+        has_deposited: Boolean(p.has_deposited),
+        referrals_count: Number(p.referrals_count) || 0,
+        referrer_id: p.referrer_id ?? null,
+        phone_verified: p.phone_verified ?? true,
+        total_deposit: calcDeposit,
+        account_status: p.account_status || "active",
+        created_at: p.created_at || new Date(Date.now() - 86_400_000).toISOString(),
+      };
+    });
   };
 
   const loadTransactions = async (): Promise<AdminTransactionRecord[]> => {
@@ -1132,6 +1164,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           user_id: uid,
           username: owner?.username || (meta.recipientUsername as string) || `User_${uid}`,
           phone: owner?.phone || "",
+          user_phone_verified: owner?.phone_verified ?? false,
+          user_has_deposited: owner?.has_deposited ?? false,
           user_balance: owner?.balance ?? 0,
           user_bonus_balance: owner?.bonus_balance ?? 0,
           amount: Number(tx.amount) || 0,
@@ -1165,6 +1199,8 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           (meta.recipientUsername as string) ||
           `User_${uid}`,
         phone: owner?.phone || "",
+        user_phone_verified: owner?.phone_verified ?? false,
+        user_has_deposited: owner?.has_deposited ?? false,
         user_balance: owner?.balance ?? 0,
         user_bonus_balance: owner?.bonus_balance ?? 0,
         amount: Number(tx.amount) || 0,
@@ -1255,6 +1291,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
   };
 
   const loadPaymentProofs = async (): Promise<AdminPaymentProofRecord[]> => {
+    const users = await loadUsers();
+    const userMap = new Map<number, AdminUserRecord>();
+    users.forEach((u) => userMap.set(u.telegram_id, u));
+
     if (ctx.supabase) {
       const { data, error } = await ctx.supabase
         .from("payment_proofs")
@@ -1262,23 +1302,36 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         .order("created_at", { ascending: false })
         .limit(200);
       if (!error && data) {
-        return data.map((p) => ({
-          id: String(p.id),
-          user_id: Number(p.user_id || 0),
-          username: p.username || `Player_${p.user_id || 0}`,
-          provider: p.provider || "telebirr",
-          ref_id: p.ref_id,
-          amount: Number(p.amount) || 0,
-          notes: p.notes || "",
-          receipt_filename: p.receipt_filename || "",
-          status: (p.status as AdminPaymentProofRecord["status"]) || "pending",
-          reviewed_by: p.reviewed_by || null,
-          reviewed_at: p.reviewed_at || null,
-          created_at: p.created_at,
-        }));
+        return data.map((p) => {
+          const uid = Number(p.user_id || 0);
+          const owner = userMap.get(uid);
+          return {
+            id: String(p.id),
+            user_id: uid,
+            username: p.username || owner?.username || `Player_${uid}`,
+            user_phone_verified: owner?.phone_verified ?? false,
+            user_has_deposited: owner?.has_deposited ?? false,
+            provider: p.provider || "telebirr",
+            ref_id: p.ref_id,
+            amount: Number(p.amount) || 0,
+            notes: p.notes || "",
+            receipt_filename: p.receipt_filename || "",
+            status: (p.status as AdminPaymentProofRecord["status"]) || "pending",
+            reviewed_by: p.reviewed_by || null,
+            reviewed_at: p.reviewed_at || null,
+            created_at: p.created_at,
+          };
+        });
       }
     }
-    return ctx.localPaymentProofs;
+    return ctx.localPaymentProofs.map((p) => {
+      const owner = userMap.get(Number(p.user_id));
+      return {
+        ...p,
+        user_phone_verified: owner?.phone_verified ?? false,
+        user_has_deposited: owner?.has_deposited ?? false,
+      };
+    });
   };
 
   const loadAuditLogs = async (): Promise<AdminAuditLogRecord[]> => {
@@ -1489,6 +1542,9 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         const verified = String(req.query.verified || "all");
         const deposited = String(req.query.deposited || "all");
 
+        const sortBy = String(req.query.sortBy || "created_at");
+        const sortOrder = String(req.query.sortOrder || "desc");
+
         let users = await loadUsers();
 
         if (search) {
@@ -1512,6 +1568,28 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
         } else if (deposited === "no") {
           users = users.filter((u) => !u.has_deposited);
         }
+
+        users.sort((a, b) => {
+          let valA = 0;
+          let valB = 0;
+          if (sortBy === "total_deposit") {
+            valA = a.total_deposit;
+            valB = b.total_deposit;
+          } else if (sortBy === "balance") {
+            valA = a.balance + a.bonus_balance;
+            valB = b.balance + b.bonus_balance;
+          } else if (sortBy === "games_won") {
+            valA = a.games_won;
+            valB = b.games_won;
+          } else if (sortBy === "referrals_count") {
+            valA = a.referrals_count;
+            valB = b.referrals_count;
+          } else {
+            valA = new Date(a.created_at).getTime();
+            valB = new Date(b.created_at).getTime();
+          }
+          return sortOrder === "asc" ? valA - valB : valB - valA;
+        });
 
         const paged = paginate(users, req.query.page, req.query.pageSize);
         return res.status(200).json({ dataMode, ...paged });
@@ -1672,7 +1750,13 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             { ...parsed.data, previousBalance: existing.balance, newBalance: nextBalance, delta: balDelta },
           );
 
-          return res.status(200).json({ success: true, newBalance: nextBalance, newBonusBalance: nextBonus });
+          return res.status(200).json({
+            success: true,
+            newBalance: nextBalance,
+            newBonusBalance: nextBonus,
+            phone_verified: Boolean(updatedRow.phone_verified),
+            has_deposited: Boolean(updatedRow.has_deposited),
+          });
         } else {
           const prof = ctx.localProfiles.find((p) => p.telegram_id === telegramId);
           if (!prof) return res.status(404).json({ error: "User not found." });
@@ -1776,11 +1860,128 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
             { ...parsed.data, previousBalance: prevBal, newBalance: nextBalance, delta: balDelta },
           );
 
-          return res.status(200).json({ success: true, newBalance: nextBalance, newBonusBalance: nextBonus });
+          return res.status(200).json({
+            success: true,
+            newBalance: nextBalance,
+            newBonusBalance: nextBonus,
+            phone_verified: Boolean(prof.phone_verified),
+            has_deposited: Boolean(prof.has_deposited),
+          });
         }
       } catch (err) {
         console.error("Admin update user error:", err);
         return res.status(500).json({ error: "Failed to update user account." });
+      }
+    },
+  );
+
+  // Quick Verify / Unverify endpoint accessible to roles with users:write OR transactions:reconcile
+  app.patch(
+    "/api/admin/users/:telegramId/verification",
+    requireAdmin(),
+    async (req: AdminRequest, res: Response) => {
+      const adminUser = req.adminUser!;
+      const canVerify =
+        adminUser.role === "super_admin" ||
+        adminUser.permissions.includes("users:write") ||
+        adminUser.permissions.includes("transactions:reconcile");
+      if (!canVerify) {
+        return res.status(403).json({
+          error: 'Insufficient permissions: requires "users:write" or "transactions:reconcile".',
+        });
+      }
+
+      const schema = z.object({
+        verified: z.boolean(),
+        note: z.string().max(300).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Invalid verification payload." });
+      }
+
+      const telegramId = Number(req.params.telegramId);
+      if (!Number.isInteger(telegramId) || telegramId <= 0) {
+        return res.status(400).json({ error: "Invalid user ID." });
+      }
+
+      try {
+        const nowIso = new Date().toISOString();
+        const nextVerified = parsed.data.verified;
+
+        if (ctx.supabase) {
+          const { data: existing, error: fetchErr } = await ctx.supabase
+            .from("profiles")
+            .select("telegram_id, username, phone_verified, has_deposited")
+            .eq("telegram_id", telegramId)
+            .maybeSingle();
+
+          if (fetchErr) throw fetchErr;
+          if (!existing) return res.status(404).json({ error: "User not found." });
+
+          const { data: updatedRow, error: updErr } = await ctx.supabase
+            .from("profiles")
+            .update({
+              phone_verified: nextVerified,
+              updated_at: nowIso,
+            })
+            .eq("telegram_id", telegramId)
+            .select("telegram_id, phone_verified, has_deposited")
+            .maybeSingle();
+
+          if (updErr) throw updErr;
+          if (!updatedRow) return res.status(404).json({ error: "User not found." });
+
+          await recordAuditLog(
+            req,
+            adminUser,
+            nextVerified ? "user.verified" : "user.unverified",
+            "profile",
+            String(telegramId),
+            {
+              username: existing.username,
+              previousVerified: Boolean(existing.phone_verified),
+              verified: nextVerified,
+              note: parsed.data.note?.trim() || undefined,
+            },
+          );
+
+          return res.status(200).json({
+            success: true,
+            telegram_id: Number(updatedRow.telegram_id),
+            phone_verified: Boolean(updatedRow.phone_verified),
+            has_deposited: Boolean(updatedRow.has_deposited),
+          });
+        } else {
+          const prof = ctx.localProfiles.find((p) => p.telegram_id === telegramId);
+          if (!prof) return res.status(404).json({ error: "User not found." });
+          const prevVerified = Boolean(prof.phone_verified);
+          prof.phone_verified = nextVerified;
+
+          await recordAuditLog(
+            req,
+            adminUser,
+            nextVerified ? "user.verified" : "user.unverified",
+            "profile",
+            String(telegramId),
+            {
+              username: prof.username,
+              previousVerified: prevVerified,
+              verified: nextVerified,
+              note: parsed.data.note?.trim() || undefined,
+            },
+          );
+
+          return res.status(200).json({
+            success: true,
+            telegram_id: prof.telegram_id,
+            phone_verified: Boolean(prof.phone_verified),
+            has_deposited: Boolean(prof.has_deposited),
+          });
+        }
+      } catch (err) {
+        console.error("Admin verify user error:", err);
+        return res.status(500).json({ error: "Failed to update verification status." });
       }
     },
   );
@@ -3175,8 +3376,10 @@ export const registerAdminRoutes = (app: Express, ctx: AdminContext) => {
           platformRules: {
             depositProviders: ["Telebirr", "CBE Birr"],
             payoutPhone: APP_CONFIG.WALLET.DEPOSIT_PHONES.STANDARD[0],
-            minDepositEtb: 30,
+            minDepositEtb: APP_CONFIG.WALLET.MIN_DEPOSIT_ETB,
+            maxDepositEtb: APP_CONFIG.WALLET.MAX_DEPOSIT_ETB,
             minWithdrawalEtb: APP_CONFIG.WALLET.MIN_WITHDRAWAL_ETB,
+            maxWithdrawalEtb: APP_CONFIG.WALLET.MAX_WITHDRAWAL_ETB,
             withdrawalHours: withdrawalSchedule.windowLabel,
             newUserBonusEtb: APP_CONFIG.BONUS.NEW_USER_ETB,
             inviteBonusEtb: APP_CONFIG.BONUS.INVITE_BONUS_ETB,
